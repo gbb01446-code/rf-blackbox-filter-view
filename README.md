@@ -1,5 +1,13 @@
 # RF Blackbox Filter View
 
+**English version**: https://gbb01446-code.github.io/rf-blackbox-filter-view/index_en.html
+
+Drop a Rotorflight Blackbox log (.BBL) into your browser and see which frequencies your filters actually remove: measured gyro spectra (raw vs filtered) for roll/pitch, with the measured attenuation decomposed into LPF / main-rotor RPM notch / static notch (theory) plus a residual (dynamic notch, tail & motor RPM notches, model error). It also checks whether your logged headspeed scale matches the actual rotor harmonics - a mismatch means your RPM notches are placed off-centre. Everything runs locally in the browser; logs are never uploaded. Validated on Rotorflight 4.6 / 4.7 logs (MSH Protos 380, ALZRC R42).
+
+---
+
+# RF Blackbox Filter View
+
 Rotorflight の Blackbox ログ（.BBL）をブラウザにドロップするだけで、フィルターがどの周波数をどれだけ消しているかを、実測スペクトルと理論の内訳で表示するツールです。
 
 **使い方**： `index.html` をブラウザで開き（または GitHub Pages の URL を開き）、.BBL ファイルをドロップするだけ。インストール不要、AI 不要、スクリプト環境不要。
