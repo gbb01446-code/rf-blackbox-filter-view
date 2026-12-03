@@ -49,6 +49,10 @@
   <input type="file" id="file" accept=".bbl,.BBL,.csv" style="display:none">
 </div>
 <div id="controls"><span id="log-picker"></span></div>
+<div class="card">
+<label>Tail gear ratio (optional) <input id="tail-ratio" type="number" step="0.001" min="1" placeholder="e.g. 4.484" style="width:110px"></label>
+<p class="muted">Used for the yaw charts and the tail-side RPM notch theory. Leave empty for roll/pitch only, as before. The entered ratio is checked against the measured peaks and applied only when it matches (if you changed pulleys, enter the actual ratio of your hardware). Enter the ratio before dropping a log, or just change it afterwards to re-analyze.</p>
+</div>
 <p id="status"></p>
 
 <div id="report-wrap" style="display:none">
@@ -58,7 +62,7 @@
 
 <footer>
   <p>How to read the findings: every number comes from this log's own measurements. Change one thing at a time and compare before/after with a new log.</p>
-  <p>Decoding uses the Rotorflight Blackbox Explorer parser itself (rotorflight-blackbox release/2.3.0, GPL). Filter View v0.1 (EN)</p>
+  <p>Decoding uses the Rotorflight Blackbox Explorer parser itself (rotorflight-blackbox release/2.3.0, GPL). Filter View v0.2 (EN)</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7183,7 +7187,7 @@ function notchQ(center, cutoff) { // firmware notchFilterGetQ()
 }
 
 // ---------- main analysis ----------
-function analyze(data) {
+function analyze(data, opts) {
   const C = data.cols, H = data.header || {};
   const get = (nm) => C[nm];
   const time = get('time');
@@ -7235,9 +7239,12 @@ function analyze(data) {
     rpmPreset: num(H.gyro_rpm_notch_preset, 0), rpmMinHz: num(H.gyro_rpm_notch_min_hz, 0),
     craft: H['Craft name'] || '', firmware: H['Firmware revision'] || '',
   };
-  const axNames = ['roll', 'pitch'];
+  let tailInfo = null;
+  const tailRatio = (opts && +opts.tailRatio > 1) ? +opts.tailRatio : null;
+  const axNames = ['roll', 'pitch', 'yaw'];
   const axes = [];
-  for (let ax = 0; ax < 2; ax++) {
+  for (let ax = 0; ax < 3; ax++) {
+    if (ax === 2 && !(tailInfo && tailInfo.verified)) break;
     const raw = get('gyroRAW[' + ax + ']').slice(ms, me);
     const adc = get('gyroADC[' + ax + ']').slice(ms, me);
     const nperseg = fs >= 900 ? 4096 : 2048;
@@ -7250,6 +7257,24 @@ function analyze(data) {
     const F = Float64Array.from(freqs);
     const empDb = smoothDb(Float64Array.from(psdA.map((v, i) => v - psdR[i])));
     const empAtt = Float64Array.from(empDb.map(v => Math.min(60, Math.max(0, -v))));
+    // peaks in RAW (prominence on dB curve)
+    const peaks = [];
+    for (let i = 2; i < freqs.length - 2; i++) {
+      if (freqs[i] < 15) continue;
+      if (psdR[i] >= psdR[i - 1] && psdR[i] >= psdR[i + 1]) {
+        const base = Math.max(Math.min(...psdR.slice(Math.max(0, i - 12), i)), Math.min(...psdR.slice(i + 1, i + 13)));
+        if (psdR[i] - base > 3) peaks.push({ f: freqs[i], rawDb: psdR[i], adcDb: psdA[i], attDb: psdR[i] - psdA[i] });
+      }
+    }
+    peaks.sort((a, b) => b.rawDb - a.rawDb);
+    if (ax === 0) {
+      tailInfo = { ratio: tailRatio, predHz: tailRatio ? rotorHz * tailRatio : 0, verified: false, peakF: 0 };
+      if (tailRatio && rotorHz > 0) {
+        let best = null;
+        for (const pk of peaks) { if (Math.abs(pk.f / tailInfo.predHz - 1) < 0.04 && (!best || pk.rawDb > best.rawDb)) best = pk; }
+        if (best && Math.abs(best.f / tailInfo.predHz - 1) <= 0.015) { tailInfo.verified = true; tailInfo.peakF = best.f; }
+      }
+    }
     // theory
     const l1 = lpfDb(F, st.lpf1Type, st.lpf1Hz), l2 = lpfDb(F, st.lpf2Type, st.lpf2Hz);
     const lpf = new Float64Array(F.length); for (let i = 0; i < F.length; i++) lpf[i] = l1[i] + l2[i];
@@ -7265,6 +7290,12 @@ function analyze(data) {
         const nd = notchDb(F, fc, q, fader);
         for (let i = 0; i < F.length; i++) rpm[i] += nd[i];
         rpmMain.push({ harm: s - 10, fc, q });
+      } else if ((s === 21 || s === 22) && q > 0 && tailInfo && tailInfo.verified) {
+        const fc = rotorHz * tailRatio * (s - 20);
+        const fader = Math.min(1, Math.max(0, (fc - minHz) / (fadeHz - minHz || 1)));
+        const nd = notchDb(F, fc, q, fader);
+        for (let i = 0; i < F.length; i++) rpm[i] += nd[i];
+        rpmMain.push({ harm: 'T' + (s - 20), fc, q });
       }
     }
     let stat = new Float64Array(F.length);
@@ -7280,17 +7311,7 @@ function analyze(data) {
       statAtt[i] = Math.min(Math.max(0, -stat[i]), Math.max(0, empAtt[i] - lpfAtt[i] - rpmAtt[i]));
       residAtt[i] = Math.max(0, empAtt[i] - lpfAtt[i] - rpmAtt[i] - statAtt[i]);
     }
-    // peaks in RAW (prominence on dB curve)
-    const peaks = [];
-    for (let i = 2; i < freqs.length - 2; i++) {
-      if (freqs[i] < 15) continue;
-      if (psdR[i] >= psdR[i - 1] && psdR[i] >= psdR[i + 1]) {
-        const base = Math.max(Math.min(...psdR.slice(Math.max(0, i - 12), i)), Math.min(...psdR.slice(i + 1, i + 13)));
-        if (psdR[i] - base > 3) peaks.push({ f: freqs[i], rawDb: psdR[i], adcDb: psdA[i], attDb: psdR[i] - psdA[i] });
-      }
-    }
-    peaks.sort((a, b) => b.rawDb - a.rawDb);
-    axes.push({ ax, name: axNames[ax], freqs, psdR, psdA, empAtt, lpfAtt, rpmAtt, statAtt, residAtt, peaks: peaks.slice(0, 8), rpmMain });
+    axes.push({ ax, name: axNames[ax], freqs, psdR, psdA, empAtt, lpfAtt, rpmAtt, statAtt, residAtt, peaks: peaks.slice(0, 8), rpmMain, hasTail: !!(tailInfo && tailInfo.verified), tailHz: (tailInfo && tailInfo.verified) ? rotorHz * tailRatio : 0 });
   }
 
   // findings
@@ -7309,6 +7330,10 @@ function analyze(data) {
       } else {
         findings.push({ title: 'Headspeed scale mismatch (check this)', body: `The 1x line sits at ${align.f.toFixed(1)} Hz, a ratio of ${ratio.toFixed(3)} vs the ${rotorHz.toFixed(1)} Hz expected from the logged headspeed of ${Math.round(headspeed)} RPM (about ${Math.abs((1 - ratio) * 100).toFixed(0)}% ${ratio < 1 ? 'low' : 'high'}). The RPM notches are placed using the same scale, so their centres are off by the same ratio.`, action: 'Before changing any filter, check the FC gear-ratio / pinion-teeth settings against the actual hardware. If you have an independent tachometer reading, compare that too.' });
       }
+    }
+    if (tailRatio && tailInfo) {
+      if (tailInfo.verified) findings.push({ title: 'Tail gear ratio matches the measurement', body: `Tail 1x predicted from the entered ratio ${tailRatio} is ${tailInfo.predHz.toFixed(1)} Hz; the strong measured peak is at ${tailInfo.peakF.toFixed(1)} Hz (ratio ${(tailInfo.peakF / tailInfo.predHz).toFixed(3)}). The tail RPM notches are included in the theory, and the yaw charts are shown.`, action: 'Keep using this ratio.' });
+      else findings.push({ title: 'Entered tail gear ratio does not match the measurement (check this)', body: `Tail 1x predicted from the entered ratio ${tailRatio} is ${tailInfo.predHz.toFixed(1)} Hz, but there is no strong peak within +/-1.5% of it. Drawing tail-notch theory from a wrong ratio would mislead, so the tail theory and yaw charts are not shown.`, action: 'Re-check the actual gear ratio from the pulley tooth counts and enter it again.' });
     }
     // strongest peak overall (roll)
     const top = roll.peaks[0];
@@ -7332,12 +7357,22 @@ function analyze(data) {
       else findings.push({ title: 'Roll 1x residue is unremarkable', body: `After filtering, 1x (${p1.f.toFixed(0)} Hz) is ${p1.adcDb.toFixed(0)} dB and does not stand out from the surrounding band.`, action: 'No change needed.' });
     }
   }
+  const yawAx = axes.find(a => a.name === 'yaw');
+  if (yawAx && tailInfo && tailInfo.verified) {
+    const top = yawAx.peaks[0];
+    if (top) {
+      const k = Math.round(top.f / tailInfo.predHz);
+      const isTail = k >= 1 && Math.abs(top.f / tailInfo.predHz - k) < 0.04;
+      const kind = isTail ? `tail rotor ${k}x` : 'peak not matching a tail harmonic';
+      findings.push({ title: `Largest yaw peak: ${top.f.toFixed(0)} Hz (${kind})`, body: `Raw ${top.rawDb.toFixed(0)} dB -> after filtering ${top.adcDb.toFixed(0)} dB (attenuation ${top.attDb.toFixed(0)} dB).`, action: top.attDb >= 25 ? 'Well attenuated. Do not strengthen filtering because of yaw.' : 'Attenuation is shallow. Check the tail mechanics (blade balance etc.) as well.' });
+    }
+  }
   findings.push({ title: 'How to change settings (applies to everything)', body: 'Change one thing at a time. Touch nothing else, log another flight in the same bank with the same flying style, and compare before/after with this graph.', action: 'Even if several candidates appear, test only the top one.' });
 
   return {
     meta: { craft: st.craft, firmware: st.firmware, rows: n, fs },
     segment: { govTarget, blockT: [tSec(bs), tSec(be)], midT: [tSec(ms), tSec(me)], headspeed, rotorHz, winS: winRows / fs },
-    settings: st, axes, findings,
+    settings: st, axes, findings, tailInfo,
   };
 }
 
@@ -7356,6 +7391,9 @@ const esc = (s) => String(s == null ? '' : s).replace(/[&<>""]/g, c => ({ '&': '
 const f0 = (v) => (v === null || v === undefined || v !== v) ? '—' : Math.round(+v);
 const f1 = (v) => (v === null || v === undefined || v !== v) ? '—' : (+v).toFixed(1);
 let bblCtx = null;
+let lastData = null, lastName = '';
+function curTail() { const v = parseFloat(($el('tail-ratio') || {}).value); return isFinite(v) && v > 1 ? v : null; }
+function analyzeNow(data) { return RFFV.analyze(data, { tailRatio: curTail() }); }
 
 function parseCsvText(text) {
   const lines = text.split('\n'); const header = {}; let di = -1;
@@ -7401,7 +7439,7 @@ function drawPSD(cv, A, rotorHz) {
   for (let f = 100; f <= 500; f += 100) { ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(f + '', X(f) - 8, pt + ih + 18); }
   // harmonic lines
   ctx.strokeStyle = COL.harm; ctx.fillStyle = COL.harm; ctx.setLineDash([5, 4]);
-  for (let k = 1; k <= 4; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); }
+  for (let k = 1; k <= 4; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + 'x', X(f) + 3, pt + 26); } }
   ctx.setLineDash([]);
   const line = (ys, col) => { ctx.strokeStyle = col; ctx.lineWidth = 1.4; ctx.beginPath(); for (let i = 0; i < A.freqs.length; i++) { const x = X(A.freqs[i]), y = Y(ys[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); } ctx.stroke(); ctx.lineWidth = 1; };
   line(A.psdR, COL.raw); line(A.psdA, COL.adc);
@@ -7430,9 +7468,9 @@ function drawStack(cv, A, rotorHz) {
   for (let i = 0; i < A.freqs.length; i++) { const x = X(A.freqs[i]), y = Y(A.empAtt[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
   ctx.stroke(); ctx.lineWidth = 1;
   ctx.strokeStyle = COL.harm; ctx.fillStyle = COL.harm; ctx.setLineDash([5, 4]);
-  for (let k = 1; k <= 4; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); }
+  for (let k = 1; k <= 4; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + 'x', X(f) + 3, pt + 26); } }
   ctx.setLineDash([]);
-  const items = [[COL.lpf, 'LPF (theory)'], [COL.rpm, 'RPM notch, main rotor (theory)'], [COL.stat, 'Static notch (theory)'], [COL.resid, 'Dynamic + other (residual, est.)'], ['#111827', 'Measured total attenuation']];
+  const items = [[COL.lpf, 'LPF (theory)'], [COL.rpm, (A.hasTail ? 'RPM notch, main + tail (theory)' : 'RPM notch, main rotor (theory)')], [COL.stat, 'Static notch (theory)'], [COL.resid, 'Dynamic + other (residual, est.)'], ['#111827', 'Measured total attenuation']];
   let ly = pt + ih - items.length * 16 - 4;
   for (const [c, t] of items) { ctx.fillStyle = c; ctx.fillRect(pl + iw - 268, ly - 9, 14, 9); ctx.fillStyle = COL.text; ctx.fillText(t, pl + iw - 248, ly); ly += 16; }
   ctx.fillStyle = COL.text; ctx.fillText('Attenuation (dB) - further down = more removed', 4, pt - 10);
@@ -7440,7 +7478,7 @@ function drawStack(cv, A, rotorHz) {
 
 // ---------- render ----------
 function render(r, fileName) {
-  const axJP = { roll: 'Roll axis', pitch: 'Pitch axis' };
+  const axJP = { roll: 'Roll axis', pitch: 'Pitch axis', yaw: 'Yaw axis' };
   let html = `<h2>${esc(r.meta.craft || fileName)}</h2>
   <p class="muted">${esc(r.meta.firmware || '')}</p>
   <div class="guide"><strong>How the analysis segment is picked (automatic)</strong>
@@ -7458,7 +7496,7 @@ function render(r, fileName) {
   const s = r.settings;
   html += `<h3>Assumptions and how to read this</h3>
   <div class="verdict v-na"><p>Filter settings (as declared in the header): LPF1 ${f0(s.lpf1Hz)} Hz (type ${f0(s.lpf1Type)}) / LPF2 ${f0(s.lpf2Hz)} Hz (type ${f0(s.lpf2Type)}) / static notch ${esc(JSON.stringify(s.notchHz))} Hz / dynamic notch ${f0(s.dynCount)} notches, Q ${f1(s.dynQ / 10)}, ${f0(s.dynMin)}-${f0(s.dynMax)} Hz / RPM preset ${f0(s.rpmPreset)}, min ${f0(s.rpmMinHz)} Hz</p>
-  <p>The gap between the blue and orange lines (upper chart) is the black line in the lower chart: the measured total attenuation. Of the breakdown, LPF, main-rotor RPM notch and static notch are computed from theory; everything else (dynamic notch, tail/motor RPM notches, model error) is estimated as the residual. The tail/motor side cannot be separated because the gear ratios are not in the Blackbox header. Theory contributions are capped at the measured total (an instantaneous notch centre goes below -60 dB, but a segment-averaged measurement cannot see that deep). The filter rate is assumed to be 4000 Hz (negligible effect on magnitudes below 500 Hz).</p></div>`;
+  <p>The gap between the blue and orange lines (upper chart) is the black line in the lower chart: the measured total attenuation. Of the breakdown, LPF, main-rotor RPM notch and static notch are computed from theory; everything else (dynamic notch, tail/motor RPM notches, model error) is estimated as the residual. The tail/motor side cannot be separated because the gear ratios are not in the Blackbox header. Theory contributions are capped at the measured total (an instantaneous notch centre goes below -60 dB, but a segment-averaged measurement cannot see that deep). The filter rate is assumed to be 4000 Hz (negligible effect on magnitudes below 500 Hz). If a tail gear ratio is entered, the tail RPM notches are included in the theory (green) and the yaw charts are shown - but only when the entered ratio matches a strong measured peak.</p></div>`;
   $el('report').innerHTML = html;
   $el('report-wrap').style.display = '';
   for (const A of r.axes) { drawPSD($el('psd-' + A.name), A, r.segment.rotorHz); drawStack($el('att-' + A.name), A, r.segment.rotorHz); }
@@ -7479,12 +7517,13 @@ async function handle(file) {
       const pick = $el('log-picker');
       pick.innerHTML = logs.length > 1 ? 'Log: ' + logs.map(l => `<button data-log="${l.log}">#${l.log + 1} ${esc(l.craft || '')} ${f0(l.durationS)}s</button>`).join(' ') : '';
       pick.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
-        try { render(RFFV.analyze(RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, +b.dataset.log)), file.name); status.textContent = ''; }
+        try { lastData = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, +b.dataset.log); render(analyzeNow(lastData), file.name); status.textContent = ''; }
         catch (e) { status.textContent = 'Could not analyze: ' + e.message; }
       }));
       data = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, logs[0].log);
     }
-    render(RFFV.analyze(data), file.name);
+    lastData = data; lastName = file.name;
+    render(analyzeNow(data), file.name);
     status.textContent = '';
   } catch (e) { status.textContent = 'Could not analyze: ' + e.message; }
 }
@@ -7496,6 +7535,7 @@ for (const ev of ['dragover', 'dragenter']) drop.addEventListener(ev, (e) => { e
 for (const ev of ['dragleave', 'drop']) drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('over'); });
 drop.addEventListener('drop', (e) => { const f = e.dataTransfer.files[0]; if (f) handle(f); });
 $el('print').addEventListener('click', () => window.print());
+$el('tail-ratio').addEventListener('change', () => { if (lastData) { try { render(analyzeNow(lastData), lastName); $el('status').textContent = ''; } catch (e) { $el('status').textContent = 'Could not analyze: ' + e.message; } } });
 })();
 
 </script>
