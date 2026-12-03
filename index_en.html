@@ -37,6 +37,8 @@
   footer { margin-top: 48px; font-size: .8rem; opacity: .65; }
   @media print { #drop, #controls, button { display: none; } body { max-width: none; } }
 #log-picker button.sel { font-weight: bold; border: 2px solid #2563eb; }
+.finding.warn { border: 2px solid #dc2626; background: rgba(220,38,38,.08); }
+.finding.warn .badge { background: #dc2626; color: #fff; }
 </style>
 </head>
 <body>
@@ -7329,12 +7331,12 @@ function analyze(data, opts) {
       if (ratio >= 0.98 && ratio <= 1.02) {
         findings.push({ title: 'Headspeed scale checks out', body: `The 1x line sits at ${align.f.toFixed(1)} Hz (ratio ${ratio.toFixed(3)} vs the ${rotorHz.toFixed(1)} Hz expected from the logged headspeed of ${Math.round(headspeed)} RPM). The RPM notches are placed against the true rotor speed.`, action: 'Leave this alone.' });
       } else {
-        findings.push({ title: 'Headspeed scale mismatch (check this)', body: `The 1x line sits at ${align.f.toFixed(1)} Hz, a ratio of ${ratio.toFixed(3)} vs the ${rotorHz.toFixed(1)} Hz expected from the logged headspeed of ${Math.round(headspeed)} RPM (about ${Math.abs((1 - ratio) * 100).toFixed(0)}% ${ratio < 1 ? 'low' : 'high'}). The RPM notches are placed using the same scale, so their centres are off by the same ratio.`, action: 'Before changing any filter, check the FC gear-ratio / pinion-teeth settings against the actual hardware. If you have an independent tachometer reading, compare that too.' });
+        findings.push({ warn: true, title: 'Headspeed scale mismatch (check this)', body: `The 1x line sits at ${align.f.toFixed(1)} Hz, a ratio of ${ratio.toFixed(3)} vs the ${rotorHz.toFixed(1)} Hz expected from the logged headspeed of ${Math.round(headspeed)} RPM (about ${Math.abs((1 - ratio) * 100).toFixed(0)}% ${ratio < 1 ? 'low' : 'high'}). The RPM notches are placed using the same scale, so their centres are off by the same ratio.`, action: 'Before changing any filter, check the FC gear-ratio / pinion-teeth settings against the actual hardware. If you have an independent tachometer reading, compare that too.' });
       }
     }
     if (tailRatio && tailInfo) {
       if (tailInfo.verified) findings.push({ title: 'Tail gear ratio matches the measurement', body: `Tail 1x predicted from the entered ratio ${tailRatio} is ${tailInfo.predHz.toFixed(1)} Hz; the strong measured peak is at ${tailInfo.peakF.toFixed(1)} Hz (ratio ${(tailInfo.peakF / tailInfo.predHz).toFixed(3)}). The tail RPM notches are included in the theory, and the yaw charts are shown.`, action: 'Keep using this ratio.' });
-      else findings.push({ title: 'Entered tail gear ratio does not match the measurement (check this)', body: `Tail 1x predicted from the entered ratio ${tailRatio} is ${tailInfo.predHz.toFixed(1)} Hz, but there is no strong peak within +/-1.5% of it. Drawing tail-notch theory from a wrong ratio would mislead, so the tail theory and yaw charts are not shown.`, action: 'Re-check the actual gear ratio from the pulley tooth counts and enter it again. On multi-flight logs, also check the flight buttons above - the verification runs against the currently selected flight.' });
+      else findings.push({ warn: true, title: 'Entered tail gear ratio does not match the measurement (check this)', body: `Tail 1x predicted from the entered ratio ${tailRatio} is ${tailInfo.predHz.toFixed(1)} Hz, but there is no strong peak within +/-1.5% of it. Drawing tail-notch theory from a wrong ratio would mislead, so the tail theory and yaw charts are not shown.`, action: 'Re-check the actual gear ratio from the pulley tooth counts and enter it again. On multi-flight logs, also check the flight buttons above - the verification runs against the currently selected flight.' });
     }
     // strongest peak overall (roll)
     const top = roll.peaks[0];
@@ -7425,7 +7427,7 @@ function setupCanvas(cv, h) {
   const ctx = cv.getContext('2d'); ctx.scale(dpr, dpr);
   return { ctx, W, H };
 }
-const COL = { raw: '#2563eb', adc: '#ea580c', lpf: '#3b82f6', rpm: '#22c55e', stat: '#a855f7', resid: '#f97316', harm: '#7c3aed', grid: '#8883', text: '#888' };
+const COL = { raw: '#2563eb', adc: '#ea580c', lpf: '#3b82f6', rpm: '#22c55e', stat: '#a855f7', resid: '#f97316', harm: '#7c3aed', tail: '#0e7490', grid: '#8883', text: '#888' };
 function xScale(W, pl, pr) { return (f) => pl + (f - 5) / (500 - 5) * (W - pl - pr); }
 
 function drawPSD(cv, A, rotorHz) {
@@ -7440,7 +7442,7 @@ function drawPSD(cv, A, rotorHz) {
   for (let f = 100; f <= 500; f += 100) { ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(f + '', X(f) - 8, pt + ih + 18); }
   // harmonic lines
   ctx.strokeStyle = COL.harm; ctx.fillStyle = COL.harm; ctx.setLineDash([5, 4]);
-  for (let k = 1; k <= 4; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + 'x', X(f) + 3, pt + 26); } }
+  for (let k = 1; k <= 4; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + 'x', X(f) + 3, pt + 26); } }
   ctx.setLineDash([]);
   const line = (ys, col) => { ctx.strokeStyle = col; ctx.lineWidth = 1.4; ctx.beginPath(); for (let i = 0; i < A.freqs.length; i++) { const x = X(A.freqs[i]), y = Y(ys[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); } ctx.stroke(); ctx.lineWidth = 1; };
   line(A.psdR, COL.raw); line(A.psdA, COL.adc);
@@ -7469,7 +7471,7 @@ function drawStack(cv, A, rotorHz) {
   for (let i = 0; i < A.freqs.length; i++) { const x = X(A.freqs[i]), y = Y(A.empAtt[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
   ctx.stroke(); ctx.lineWidth = 1;
   ctx.strokeStyle = COL.harm; ctx.fillStyle = COL.harm; ctx.setLineDash([5, 4]);
-  for (let k = 1; k <= 4; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + 'x', X(f) + 3, pt + 26); } }
+  for (let k = 1; k <= 4; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + 'x', X(f) + 3, pt + 26); } }
   ctx.setLineDash([]);
   const items = [[COL.lpf, 'LPF (theory)'], [COL.rpm, (A.hasTail ? 'RPM notch, main + tail (theory)' : 'RPM notch, main rotor (theory)')], [COL.stat, 'Static notch (theory)'], [COL.resid, 'Dynamic + other (residual, est.)'], ['#111827', 'Measured total attenuation']];
   let ly = pt + ih - items.length * 16 - 4;
@@ -7492,7 +7494,7 @@ function render(r, fileName) {
   }
   html += `<h3>Comments (findings from the measurements, with the next step)</h3>`;
   r.findings.forEach((fd, i) => {
-    html += `<div class="finding"><p><span class="badge b-fact">${i + 1}</span><strong>${esc(fd.title)}</strong></p><p>${esc(fd.body)}</p>${fd.action ? `<p class="action">-> Next step: ${esc(fd.action)}</p>` : ''}</div>`;
+    html += `<div class="finding${fd.warn ? ' warn' : ''}"><p><span class="badge b-fact">${i + 1}</span><strong>${esc(fd.title)}</strong></p><p>${esc(fd.body)}</p>${fd.action ? `<p class="action">-> Next step: ${esc(fd.action)}</p>` : ''}</div>`;
   });
   const s = r.settings;
   html += `<h3>Assumptions and how to read this</h3>
