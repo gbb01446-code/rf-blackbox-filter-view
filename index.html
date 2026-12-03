@@ -7473,7 +7473,7 @@ function drawPSD(cv, A, rotorHz) {
   for (let f = 100; f <= 500; f += 100) { ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(f + '', X(f) - 8, pt + ih + 18); }
   // harmonic lines
   ctx.strokeStyle = COL.harm; ctx.fillStyle = COL.harm; ctx.setLineDash([5, 4]);
-  for (let k = 1; k <= 4; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + '×', X(f) + 3, pt + 26); } }
+  for (let k = 1; k <= 6; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + '×', X(f) + 3, pt + 26); } }
   ctx.setLineDash([]);
   const line = (ys, col) => { ctx.strokeStyle = col; ctx.lineWidth = 1.4; ctx.beginPath(); for (let i = 0; i < A.freqs.length; i++) { const x = X(A.freqs[i]), y = Y(ys[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); } ctx.stroke(); ctx.lineWidth = 1; };
   line(A.psdR, COL.raw); line(A.psdA, COL.adc);
@@ -7502,7 +7502,7 @@ function drawStack(cv, A, rotorHz) {
   for (let i = 0; i < A.freqs.length; i++) { const x = X(A.freqs[i]), y = Y(A.empAtt[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
   ctx.stroke(); ctx.lineWidth = 1;
   ctx.strokeStyle = COL.harm; ctx.fillStyle = COL.harm; ctx.setLineDash([5, 4]);
-  for (let k = 1; k <= 4; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + '×', X(f) + 3, pt + 26); } }
+  for (let k = 1; k <= 6; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + '×', X(f) + 3, pt + 26); } }
   ctx.setLineDash([]);
   const items = [[COL.lpf, 'LPF（理論）'], [COL.rpm, (A.hasTail ? 'RPMノッチ・メイン＋テール（理論）' : 'RPMノッチ・メイン側（理論）')], [COL.stat, '静的ノッチ（理論）'], [COL.resid, 'ダイナミック＋その他（残差・推定）'], ['#111827', '実測の総減衰']];
   let ly = pt + ih - items.length * 16 - 4;
