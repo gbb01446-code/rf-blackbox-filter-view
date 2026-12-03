@@ -65,7 +65,7 @@
 
 <footer>
   <p>読み方： <span class="badge b-fact">確実</span> 実測した事実 ／ <span class="badge b-maybe">可能性</span> ログからの解釈（要テストフライトで確認）。推奨は一度に1つだけ変更し、変更前後のログで比べるのが前提です。このツールは「自分のログで何が起きているか分かるまで」の入口版で、フライトの狙いや体感までは判断しません。</p>
-  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.2</p>
+  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.2.2</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7225,13 +7225,37 @@ function analyze(data, opts) {
     }
   }
   if (bs < 0) throw new Error('飛行区間（モーターON）が見つかりません');
-  const blockRows = be - bs;
+  // flight span: headspeed >= 90% of the bank, sustained (takeoff/landing detection)
+  let stableSpanS = 0, spanA = -1, spanB = -1;
+  if (hsCol && govTarget > 0) {
+    const thr = govTarget * 0.9, hold = Math.max(1, Math.round(fs * 0.5)), step = Math.max(1, Math.round(fs / 40));
+    const sustained = (i, dir) => {
+      for (let k = 0; k <= hold; k += step) { const j = i + dir * k; if (j < bs || j >= be) break; if (!(hsCol[j] >= thr * 0.97)) return false; }
+      return true;
+    };
+    for (let i = bs; i < be; i++) if (isFinite(hsCol[i]) && hsCol[i] >= thr && sustained(i, 1)) { spanA = i; break; }
+    if (spanA >= 0) for (let i = be - 1; i > spanA; i--) if (isFinite(hsCol[i]) && hsCol[i] >= thr && sustained(i, -1)) { spanB = i; break; }
+    if (spanA >= 0 && spanB > spanA) stableSpanS = tSec(spanB) - tSec(spanA);
+  }
+  const segA = stableSpanS > 0 ? spanA : bs, segB = stableSpanS > 0 ? spanB : be;
+  const blockRows = segB - segA;
   const winRows = Math.min(blockRows, Math.round(20 * fs));
-  const ms = bs + Math.floor((blockRows - winRows) / 2), me = ms + winRows;
+  const ms = segA + Math.floor((blockRows - winRows) / 2), me = ms + winRows;
   const segHs = [];
   if (hsCol) for (let i = ms; i < me; i++) if (isFinite(hsCol[i])) segHs.push(hsCol[i]);
   const headspeed = mean(segHs);
   const rotorHz = headspeed / 60;
+  let hsStd = 0;
+  if (segHs.length) { let s2 = 0; for (const v of segHs) s2 += (v - headspeed) * (v - headspeed); hsStd = Math.sqrt(s2 / segHs.length); }
+  const stdPct = headspeed > 0 ? hsStd / headspeed * 100 : 0;
+  const devPct = govTarget > 0 ? (headspeed / govTarget - 1) * 100 : 0;
+  const gateReasons = [];
+  if (hsCol && govTarget > 0) {
+    if (stableSpanS <= 0) gateReasons.push('noStable');
+    else if (stableSpanS < 10) gateReasons.push('shortSpan');
+    if (stdPct > 5) gateReasons.push('unstable');
+  }
+  const gate = { bad: gateReasons.length > 0, reasons: gateReasons, stableSpanS, stdPct, devPct };
 
   // settings
   const st = {
@@ -7319,8 +7343,15 @@ function analyze(data, opts) {
 
   // findings
   const findings = [];
+  if (gate.bad) {
+    const parts = [];
+    if (gate.reasons.includes('noStable')) parts.push(`ヘッドスピードがバンク（目標 ${Math.round(govTarget)} RPM）の90%に一度も届いていません。ベンチ調整やメインブレード無しのログの可能性があります`);
+    if (gate.reasons.includes('shortSpan')) parts.push(`回転数が安定していた区間が ${gate.stableSpanS.toFixed(0)} 秒しかありません（離陸直後と着陸前後が大半のログです）`);
+    if (gate.reasons.includes('unstable')) parts.push(`解析区間のヘッドスピードのばらつきが大きいです（標準偏差 ${gate.stdPct.toFixed(1)}%、バンクとの乖離 ${gate.devPct >= 0 ? '+' : ''}${gate.devPct.toFixed(1)}%）`);
+    findings.push({ warn: true, title: 'このフライトは判定に適しません（要確認）', body: parts.join('。') + '。物差しになる回転数が安定していないため、このフライトではフィルターの良し悪しの判定は出しません。グラフは参考表示です。', action: '回転数が安定した通常フライト（バンクで落ち着いて飛んだ区間が10秒以上あるログ）で見直す。' });
+  }
   const roll = axes[0];
-  if (roll && rotorHz > 0) {
+  if (!gate.bad && roll && rotorHz > 0) {
     // 1x alignment: strongest RAW peak within 0.8-1.2x of expected 1x (roll or pitch)
     let align = null;
     for (const A of axes) for (const p of A.peaks) {
@@ -7361,7 +7392,7 @@ function analyze(data, opts) {
     }
   }
   const yawAx = axes.find(a => a.name === 'yaw');
-  if (yawAx && tailInfo && tailInfo.verified) {
+  if (!gate.bad && yawAx && tailInfo && tailInfo.verified) {
     const top = yawAx.peaks[0];
     if (top) {
       const k = Math.round(top.f / tailInfo.predHz);
@@ -7370,11 +7401,11 @@ function analyze(data, opts) {
       findings.push({ title: `ヨーでいちばん大きな山： ${top.f.toFixed(0)} Hz（${kind}）`, body: `生値 ${top.rawDb.toFixed(0)} dB → フィルター後 ${top.adcDb.toFixed(0)} dB（減衰 ${top.attDb.toFixed(0)} dB）。`, action: top.attDb >= 25 ? '十分減衰しています。ヨーを理由にフィルターを重くしない。' : '減衰が浅めです。テール側の機械系（ブレードのバランスなど）も含めて確認する。' });
     }
   }
-  findings.push({ title: '設定変更の手順（共通）', body: '変更は一度に1つだけ。他は一切触らず、同じバンク・同じ飛ばし方でもう1本ログを取り、このグラフで変更前後を比べます。', action: '候補が複数あっても、試すのは一番上の1つだけ。' });
+  if (!gate.bad) findings.push({ title: '設定変更の手順（共通）', body: '変更は一度に1つだけ。他は一切触らず、同じバンク・同じ飛ばし方でもう1本ログを取り、このグラフで変更前後を比べます。', action: '候補が複数あっても、試すのは一番上の1つだけ。' });
 
   return {
     meta: { craft: st.craft, firmware: st.firmware, rows: n, fs },
-    segment: { govTarget, blockT: [tSec(bs), tSec(be)], midT: [tSec(ms), tSec(me)], headspeed, rotorHz, winS: winRows / fs },
+    segment: { govTarget, blockT: [tSec(bs), tSec(be)], midT: [tSec(ms), tSec(me)], headspeed, rotorHz, winS: winRows / fs, gate },
     settings: st, axes, findings, tailInfo,
   };
 }
@@ -7486,8 +7517,8 @@ function render(r, fileName) {
   <p class="muted">${esc(r.meta.firmware || '')}</p>
   <div class="guide"><strong>解析区間の切り出しルール（自動）</strong>
   <ol><li>モーターON の中で最も多い govRequest（バンク）を選び、その最長連続区間を使う（RPMノッチの位置はヘッドスピードで決まるため、バンクを混ぜない）</li>
-  <li>その真ん中の ${f0(r.segment.winS)} 秒を使う（切り替え直後の過渡を避ける）</li></ol>
-  <p>対象バンク: govRequest ${r.segment.govTarget === null ? '—' : f0(r.segment.govTarget)} RPM ／ 区間 ${f1(r.segment.midT[0])}〜${f1(r.segment.midT[1])} 秒 ／ ヘッドスピード平均 ${f0(r.segment.headspeed)} RPM（1× = ${f1(r.segment.rotorHz)} Hz）</p></div>`;
+  <li>ヘッドスピードがバンクの90%以上で安定した区間の真ん中の ${f0(r.segment.winS)} 秒を使う（離陸直後と着陸前後の過渡を避ける）</li></ol>
+  <p>対象バンク: govRequest ${r.segment.govTarget === null ? '—' : f0(r.segment.govTarget)} RPM ／ 区間 ${f1(r.segment.midT[0])}〜${f1(r.segment.midT[1])} 秒 ／ ヘッドスピード平均 ${f0(r.segment.headspeed)} RPM（1× = ${f1(r.segment.rotorHz)} Hz）</p></div>` + (r.segment.gate && r.segment.gate.bad ? '<div class="finding warn" style="margin:12px 0"><p><span class="badge b-fact">!</span><strong>このフライトは判定に適しません — グラフと所見は参考表示です</strong></p></div>' : '');
   for (const A of r.axes) {
     html += `<h3>${axJP[A.name]} — 上段：振動の強さ</h3><canvas id="psd-${A.name}"></canvas>
              <h3>${axJP[A.name]} — 下段：減衰の内訳（色分け面積）</h3><canvas id="att-${A.name}"></canvas>`;
@@ -7522,14 +7553,14 @@ async function handle(file) {
       pick.innerHTML = logs.length > 1 ? 'ログ: ' + logs.map(l => `<button data-log="${l.log}"${l === defLog ? ' class="sel"' : ''}>#${l.log + 1} ${esc(l.craft || '')} ${f0(l.durationS)}秒</button>`).join(' ') : '';
       pick.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
         try { lastData = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, +b.dataset.log); pick.querySelectorAll('button').forEach(x => x.classList.toggle('sel', x === b)); render(analyzeNow(lastData), file.name); status.textContent = ''; }
-        catch (e) { status.textContent = '解析できませんでした: ' + e.message; }
+        catch (e) { $el('report-wrap').style.display = 'none'; status.textContent = '解析できませんでした: ' + e.message; }
       }));
       data = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, defLog.log);
     }
     lastData = data; lastName = file.name;
     render(analyzeNow(data), file.name);
     status.textContent = '';
-  } catch (e) { status.textContent = '解析できませんでした: ' + e.message; }
+  } catch (e) { $el('report-wrap').style.display = 'none'; status.textContent = '解析できませんでした: ' + e.message; }
 }
 
 const drop = $el('drop'), fileInput = $el('file');
@@ -7540,7 +7571,7 @@ for (const ev of ['dragleave', 'drop']) drop.addEventListener(ev, (e) => { e.pre
 drop.addEventListener('drop', (e) => { const f = e.dataTransfer.files[0]; if (f) handle(f); });
 $el('print').addEventListener('click', () => window.print());
 let tailTimer = null;
-const reRun = () => { if (lastData) { try { render(analyzeNow(lastData), lastName); $el('status').textContent = ''; } catch (e) { $el('status').textContent = '解析できませんでした: ' + e.message; } } };
+const reRun = () => { if (lastData) { try { render(analyzeNow(lastData), lastName); $el('status').textContent = ''; } catch (e) { $el('report-wrap').style.display = 'none'; $el('status').textContent = '解析できませんでした: ' + e.message; } } };
 $el('tail-ratio').addEventListener('change', reRun);
 $el('tail-ratio').addEventListener('input', () => { clearTimeout(tailTimer); tailTimer = setTimeout(reRun, 350); });
 })();

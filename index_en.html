@@ -65,7 +65,7 @@
 
 <footer>
   <p>How to read the findings: every number comes from this log's own measurements. Change one thing at a time and compare before/after with a new log.</p>
-  <p>Decoding uses the Rotorflight Blackbox Explorer parser itself (rotorflight-blackbox release/2.3.0, GPL). Filter View v0.2 (EN)</p>
+  <p>Decoding uses the Rotorflight Blackbox Explorer parser itself (rotorflight-blackbox release/2.3.0, GPL). Filter View v0.2.2 (EN)</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7225,13 +7225,37 @@ function analyze(data, opts) {
     }
   }
   if (bs < 0) throw new Error('No flight segment (motor on) found');
-  const blockRows = be - bs;
+  // flight span: headspeed >= 90% of the bank, sustained (takeoff/landing detection)
+  let stableSpanS = 0, spanA = -1, spanB = -1;
+  if (hsCol && govTarget > 0) {
+    const thr = govTarget * 0.9, hold = Math.max(1, Math.round(fs * 0.5)), step = Math.max(1, Math.round(fs / 40));
+    const sustained = (i, dir) => {
+      for (let k = 0; k <= hold; k += step) { const j = i + dir * k; if (j < bs || j >= be) break; if (!(hsCol[j] >= thr * 0.97)) return false; }
+      return true;
+    };
+    for (let i = bs; i < be; i++) if (isFinite(hsCol[i]) && hsCol[i] >= thr && sustained(i, 1)) { spanA = i; break; }
+    if (spanA >= 0) for (let i = be - 1; i > spanA; i--) if (isFinite(hsCol[i]) && hsCol[i] >= thr && sustained(i, -1)) { spanB = i; break; }
+    if (spanA >= 0 && spanB > spanA) stableSpanS = tSec(spanB) - tSec(spanA);
+  }
+  const segA = stableSpanS > 0 ? spanA : bs, segB = stableSpanS > 0 ? spanB : be;
+  const blockRows = segB - segA;
   const winRows = Math.min(blockRows, Math.round(20 * fs));
-  const ms = bs + Math.floor((blockRows - winRows) / 2), me = ms + winRows;
+  const ms = segA + Math.floor((blockRows - winRows) / 2), me = ms + winRows;
   const segHs = [];
   if (hsCol) for (let i = ms; i < me; i++) if (isFinite(hsCol[i])) segHs.push(hsCol[i]);
   const headspeed = mean(segHs);
   const rotorHz = headspeed / 60;
+  let hsStd = 0;
+  if (segHs.length) { let s2 = 0; for (const v of segHs) s2 += (v - headspeed) * (v - headspeed); hsStd = Math.sqrt(s2 / segHs.length); }
+  const stdPct = headspeed > 0 ? hsStd / headspeed * 100 : 0;
+  const devPct = govTarget > 0 ? (headspeed / govTarget - 1) * 100 : 0;
+  const gateReasons = [];
+  if (hsCol && govTarget > 0) {
+    if (stableSpanS <= 0) gateReasons.push('noStable');
+    else if (stableSpanS < 10) gateReasons.push('shortSpan');
+    if (stdPct > 5) gateReasons.push('unstable');
+  }
+  const gate = { bad: gateReasons.length > 0, reasons: gateReasons, stableSpanS, stdPct, devPct };
 
   // settings
   const st = {
@@ -7319,8 +7343,15 @@ function analyze(data, opts) {
 
   // findings
   const findings = [];
+  if (gate.bad) {
+    const parts = [];
+    if (gate.reasons.includes('noStable')) parts.push(`the headspeed never reached 90% of the bank (target ${Math.round(govTarget)} RPM) — this may be a bench or blades-off log`);
+    if (gate.reasons.includes('shortSpan')) parts.push(`the headspeed was stable for only ${gate.stableSpanS.toFixed(0)} s (mostly spool-up / spool-down)`);
+    if (gate.reasons.includes('unstable')) parts.push(`the headspeed varies a lot inside the analysis window (std ${gate.stdPct.toFixed(1)}%, deviation from bank ${gate.devPct >= 0 ? '+' : ''}${gate.devPct.toFixed(1)}%)`);
+    findings.push({ warn: true, title: 'This flight is not suitable for verdicts (check this)', body: 'In this flight ' + parts.join('; ') + '. With the headspeed ruler unstable, no filter verdicts are given for this flight; the charts are reference only.', action: 'Use a normal flight log with at least 10 s of settled flight at the bank headspeed.' });
+  }
   const roll = axes[0];
-  if (roll && rotorHz > 0) {
+  if (!gate.bad && roll && rotorHz > 0) {
     // 1x alignment: strongest RAW peak within 0.8-1.2x of expected 1x (roll or pitch)
     let align = null;
     for (const A of axes) for (const p of A.peaks) {
@@ -7361,7 +7392,7 @@ function analyze(data, opts) {
     }
   }
   const yawAx = axes.find(a => a.name === 'yaw');
-  if (yawAx && tailInfo && tailInfo.verified) {
+  if (!gate.bad && yawAx && tailInfo && tailInfo.verified) {
     const top = yawAx.peaks[0];
     if (top) {
       const k = Math.round(top.f / tailInfo.predHz);
@@ -7370,11 +7401,11 @@ function analyze(data, opts) {
       findings.push({ title: `Largest yaw peak: ${top.f.toFixed(0)} Hz (${kind})`, body: `Raw ${top.rawDb.toFixed(0)} dB -> after filtering ${top.adcDb.toFixed(0)} dB (attenuation ${top.attDb.toFixed(0)} dB).`, action: top.attDb >= 25 ? 'Well attenuated. Do not strengthen filtering because of yaw.' : 'Attenuation is shallow. Check the tail mechanics (blade balance etc.) as well.' });
     }
   }
-  findings.push({ title: 'How to change settings (applies to everything)', body: 'Change one thing at a time. Touch nothing else, log another flight in the same bank with the same flying style, and compare before/after with this graph.', action: 'Even if several candidates appear, test only the top one.' });
+  if (!gate.bad) findings.push({ title: 'How to change settings (applies to everything)', body: 'Change one thing at a time. Touch nothing else, log another flight in the same bank with the same flying style, and compare before/after with this graph.', action: 'Even if several candidates appear, test only the top one.' });
 
   return {
     meta: { craft: st.craft, firmware: st.firmware, rows: n, fs },
-    segment: { govTarget, blockT: [tSec(bs), tSec(be)], midT: [tSec(ms), tSec(me)], headspeed, rotorHz, winS: winRows / fs },
+    segment: { govTarget, blockT: [tSec(bs), tSec(be)], midT: [tSec(ms), tSec(me)], headspeed, rotorHz, winS: winRows / fs, gate },
     settings: st, axes, findings, tailInfo,
   };
 }
@@ -7486,8 +7517,8 @@ function render(r, fileName) {
   <p class="muted">${esc(r.meta.firmware || '')}</p>
   <div class="guide"><strong>How the analysis segment is picked (automatic)</strong>
   <ol><li>Among motor-on samples, take the most common govRequest (bank) and use its longest contiguous block (RPM notch placement depends on headspeed, so banks are never mixed)</li>
-  <li>Use the middle ${f0(r.segment.winS)} seconds of that block (avoids switching transients)</li></ol>
-  <p>Bank: govRequest ${r.segment.govTarget === null ? '—' : f0(r.segment.govTarget)} RPM / segment ${f1(r.segment.midT[0])}-${f1(r.segment.midT[1])} s / mean headspeed ${f0(r.segment.headspeed)} RPM (1x = ${f1(r.segment.rotorHz)} Hz)</p></div>`;
+  <li>Use the middle ${f0(r.segment.winS)} s of the span where the headspeed stays at or above 90% of the bank (avoids takeoff/landing transients)</li></ol>
+  <p>Bank: govRequest ${r.segment.govTarget === null ? '—' : f0(r.segment.govTarget)} RPM / segment ${f1(r.segment.midT[0])}-${f1(r.segment.midT[1])} s / mean headspeed ${f0(r.segment.headspeed)} RPM (1x = ${f1(r.segment.rotorHz)} Hz)</p></div>` + (r.segment.gate && r.segment.gate.bad ? '<div class="finding warn" style="margin:12px 0"><p><span class="badge b-fact">!</span><strong>This flight is not suitable for verdicts — charts and findings are reference only</strong></p></div>' : '');
   for (const A of r.axes) {
     html += `<h3>${axJP[A.name]} - upper: vibration level</h3><canvas id="psd-${A.name}"></canvas>
              <h3>${axJP[A.name]} - lower: attenuation breakdown (stacked)</h3><canvas id="att-${A.name}"></canvas>`;
@@ -7522,14 +7553,14 @@ async function handle(file) {
       pick.innerHTML = logs.length > 1 ? 'Log: ' + logs.map(l => `<button data-log="${l.log}"${l === defLog ? ' class="sel"' : ''}>#${l.log + 1} ${esc(l.craft || '')} ${f0(l.durationS)}s</button>`).join(' ') : '';
       pick.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
         try { lastData = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, +b.dataset.log); pick.querySelectorAll('button').forEach(x => x.classList.toggle('sel', x === b)); render(analyzeNow(lastData), file.name); status.textContent = ''; }
-        catch (e) { status.textContent = 'Could not analyze: ' + e.message; }
+        catch (e) { $el('report-wrap').style.display = 'none'; status.textContent = 'Could not analyze: ' + e.message; }
       }));
       data = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, defLog.log);
     }
     lastData = data; lastName = file.name;
     render(analyzeNow(data), file.name);
     status.textContent = '';
-  } catch (e) { status.textContent = 'Could not analyze: ' + e.message; }
+  } catch (e) { $el('report-wrap').style.display = 'none'; status.textContent = 'Could not analyze: ' + e.message; }
 }
 
 const drop = $el('drop'), fileInput = $el('file');
@@ -7540,7 +7571,7 @@ for (const ev of ['dragleave', 'drop']) drop.addEventListener(ev, (e) => { e.pre
 drop.addEventListener('drop', (e) => { const f = e.dataTransfer.files[0]; if (f) handle(f); });
 $el('print').addEventListener('click', () => window.print());
 let tailTimer = null;
-const reRun = () => { if (lastData) { try { render(analyzeNow(lastData), lastName); $el('status').textContent = ''; } catch (e) { $el('status').textContent = 'Could not analyze: ' + e.message; } } };
+const reRun = () => { if (lastData) { try { render(analyzeNow(lastData), lastName); $el('status').textContent = ''; } catch (e) { $el('report-wrap').style.display = 'none'; $el('status').textContent = 'Could not analyze: ' + e.message; } } };
 $el('tail-ratio').addEventListener('change', reRun);
 $el('tail-ratio').addEventListener('input', () => { clearTimeout(tailTimer); tailTimer = setTimeout(reRun, 350); });
 })();
