@@ -53,8 +53,9 @@
 </div>
 <div id="controls"><span id="log-picker"></span></div>
 <div class="card">
-<label>Tail gear ratio (optional) <input id="tail-ratio" type="number" step="0.001" min="1" placeholder="e.g. 4.484" style="width:110px"></label>
-<p class="muted">Used for the yaw charts and the tail-side RPM notch theory. Leave empty for roll/pitch only, as before. The entered ratio is checked against the measured peaks and applied only when it matches (if you changed pulleys, enter the actual ratio of your hardware). Enter the ratio before dropping a log, or just change it afterwards to re-analyze.</p>
+<label>Tail gear ratio (optional) <input id="tail-ratio" type="text" placeholder="e.g. 4.484" style="width:110px"></label>
+<label style="margin-left:14px">Motor ratio (optional) <input id="motor-ratio" type="text" placeholder="e.g. 5.714 or 120/21" style="width:160px"></label>
+<p class="muted">The tail ratio feeds the yaw charts and the tail-side RPM notch theory; the motor ratio (main gear teeth / pinion teeth - tooth counts like "120/21" also work) feeds the motor-side RPM notch theory. Leave blank for the conventional view. Each entered ratio is verified against the measured peaks and applied only when it matches (enter the actual ratio if you changed a pulley or pinion). Drop a log after entering, or just change the ratio on an already-loaded log to re-analyze.<br>If you do not enter a ratio, the attenuation from the tail/motor notches cannot be identified and is shown inside the orange residual. Enter a ratio that matches the measurement and that share moves to the green theory.</p>
 </div>
 <p id="status"></p>
 
@@ -65,7 +66,7 @@
 
 <footer>
   <p>How to read the findings: every number comes from this log's own measurements. Change one thing at a time and compare before/after with a new log.</p>
-  <p>Decoding uses the Rotorflight Blackbox Explorer parser itself (rotorflight-blackbox release/2.3.0, GPL). Filter View v0.2.2 (EN)</p>
+  <p>Decoding uses the Rotorflight Blackbox Explorer parser itself (rotorflight-blackbox release/2.3.0, GPL). Filter View v0.3 (EN)</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7267,8 +7268,42 @@ function analyze(data, opts) {
     craft: H['Craft name'] || '', firmware: H['Firmware revision'] || '',
   };
   let tailInfo = null;
-  const tailRatio = (opts && +opts.tailRatio > 1) ? +opts.tailRatio : null;
+  let motorInfo = null;
   const axNames = ['roll', 'pitch', 'yaw'];
+  const tailRatio = (opts && +opts.tailRatio > 1) ? +opts.tailRatio : null;
+  const motorRatio = (opts && +opts.motorRatio > 1) ? +opts.motorRatio : null;
+  if (motorRatio && rotorHz > 0) {
+    motorInfo = { ratio: motorRatio, predHz: rotorHz * motorRatio, verified: false, peakF: 0 };
+    const npk = fs >= 900 ? 4096 : 2048;
+    const specOf = (w) => { const fr = [], pr = []; for (let k = 0; k < w.freqs.length; k++) if (w.freqs[k] >= 5 && w.freqs[k] <= 500) { fr.push(w.freqs[k]); pr.push(10 * Math.log10(w.psd[k] + 1e-12)); } return { fr, pr }; };
+    const detect = (fr, pr) => { const out = []; for (let i = 2; i < fr.length - 2; i++) { if (fr[i] < 15) continue; if (pr[i] >= pr[i - 1] && pr[i] >= pr[i + 1]) { const base = Math.max(Math.min(...pr.slice(Math.max(0, i - 12), i)), Math.min(...pr.slice(i + 1, i + 13))); if (pr[i] - base > 3) out.push({ f: fr[i], rawDb: pr[i] }); } } return out; };
+    let cand = [];
+    let yawSpecR = null, yawSpecA = null;
+    for (let axx = 0; axx < 3; axx++) {
+      const w = welch(get('gyroRAW[' + axx + ']').slice(ms, me), fs, npk);
+      if (!w) continue;
+      const sp = specOf(w); cand = cand.concat(detect(sp.fr, sp.pr));
+      if (axx === 2) { yawSpecR = sp; const wa2 = welch(get('gyroADC[2]').slice(ms, me), fs, npk); if (wa2) yawSpecA = specOf(wa2); }
+    }
+    let best = null;
+    for (const pk of cand) if (Math.abs(pk.f / motorInfo.predHz - 1) < 0.04 && (!best || pk.rawDb > best.rawDb)) best = pk;
+    if (best && Math.abs(best.f / motorInfo.predHz - 1) <= 0.015 && yawSpecR && yawSpecA) {
+      // notch signature: the FC's own motor notch carves extra attenuation at the true motor
+      // frequency that LPF + main/tail RPM theory cannot explain (residual local max on yaw).
+      const F2 = Float64Array.from(yawSpecR.fr);
+      const empDb2 = smoothDb(Float64Array.from(yawSpecA.pr.map((v, i) => v - yawSpecR.pr[i])));
+      const l1 = lpfDb(F2, st.lpf1Type, st.lpf1Hz), l2 = lpfDb(F2, st.lpf2Type, st.lpf2Hz);
+      const rpm2 = new Float64Array(F2.length);
+      const srcs2 = arr(H['gyro_rpm_notch_source_yaw']), qs2 = arr(H['gyro_rpm_notch_q_yaw']);
+      const minHz2 = st.rpmMinHz > 0 ? st.rpmMinHz : 20, fadeHz2 = 1.25 * minHz2;
+      for (let b = 0; b < srcs2.length; b++) { const s = srcs2[b], q = (qs2[b] || 0) / 10;
+        if (s >= 11 && s <= 14 && q > 0) { const fc = rotorHz * (s - 10); const fd = Math.min(1, Math.max(0, (fc - minHz2) / (fadeHz2 - minHz2 || 1))); const nd = notchDb(F2, fc, q, fd); for (let i = 0; i < F2.length; i++) rpm2[i] += nd[i]; } }
+      const residAt = (f0) => { let bi = 0; for (let i = 0; i < F2.length; i++) if (Math.abs(F2[i] - f0) < Math.abs(F2[bi] - f0)) bi = i; const emp = Math.min(60, Math.max(0, -empDb2[bi])); return Math.max(0, emp + (l1[bi] + l2[bi]) + rpm2[bi]); };
+      const rc = residAt(best.f);
+      if (rc >= 1.0 && rc >= residAt(best.f * 0.97) && rc >= residAt(best.f * 1.03)) { motorInfo.verified = true; motorInfo.peakF = best.f; }
+    }
+  }
+
   const axes = [];
   for (let ax = 0; ax < 3; ax++) {
     if (ax === 2 && !(tailInfo && tailInfo.verified)) break;
@@ -7302,6 +7337,7 @@ function analyze(data, opts) {
         if (best && Math.abs(best.f / tailInfo.predHz - 1) <= 0.015) { tailInfo.verified = true; tailInfo.peakF = best.f; }
       }
     }
+    // motorInfo is precomputed before the axis loop (peak + notch-signature verification)}
     // theory
     const l1 = lpfDb(F, st.lpf1Type, st.lpf1Hz), l2 = lpfDb(F, st.lpf2Type, st.lpf2Hz);
     const lpf = new Float64Array(F.length); for (let i = 0; i < F.length; i++) lpf[i] = l1[i] + l2[i];
@@ -7323,6 +7359,12 @@ function analyze(data, opts) {
         const nd = notchDb(F, fc, q, fader);
         for (let i = 0; i < F.length; i++) rpm[i] += nd[i];
         rpmMain.push({ harm: 'T' + (s - 20), fc, q });
+      } else if (s === 10 && q > 0 && motorInfo && motorInfo.verified) {
+        const fc = rotorHz * motorRatio;
+        const fader = Math.min(1, Math.max(0, (fc - minHz) / (fadeHz - minHz || 1)));
+        const nd = notchDb(F, fc, q, fader);
+        for (let i = 0; i < F.length; i++) rpm[i] += nd[i];
+        rpmMain.push({ harm: 'M1', fc, q });
       }
     }
     let stat = new Float64Array(F.length);
@@ -7338,7 +7380,7 @@ function analyze(data, opts) {
       statAtt[i] = Math.min(Math.max(0, -stat[i]), Math.max(0, empAtt[i] - lpfAtt[i] - rpmAtt[i]));
       residAtt[i] = Math.max(0, empAtt[i] - lpfAtt[i] - rpmAtt[i] - statAtt[i]);
     }
-    axes.push({ ax, name: axNames[ax], freqs, psdR, psdA, empAtt, lpfAtt, rpmAtt, statAtt, residAtt, peaks: peaks.slice(0, 8), rpmMain, hasTail: !!(tailInfo && tailInfo.verified), tailHz: (tailInfo && tailInfo.verified) ? rotorHz * tailRatio : 0 });
+    axes.push({ ax, name: axNames[ax], freqs, psdR, psdA, empAtt, lpfAtt, rpmAtt, statAtt, residAtt, peaks: peaks.slice(0, 8), rpmMain, hasTail: !!(tailInfo && tailInfo.verified), tailHz: (tailInfo && tailInfo.verified) ? rotorHz * tailRatio : 0, motorHz: (motorInfo && motorInfo.verified) ? rotorHz * motorRatio : 0 });
   }
 
   // findings
@@ -7368,6 +7410,10 @@ function analyze(data, opts) {
     if (tailRatio && tailInfo) {
       if (tailInfo.verified) findings.push({ title: 'Tail gear ratio matches the measurement', body: `Tail 1x predicted from the entered ratio ${tailRatio} is ${tailInfo.predHz.toFixed(1)} Hz; the strong measured peak is at ${tailInfo.peakF.toFixed(1)} Hz (ratio ${(tailInfo.peakF / tailInfo.predHz).toFixed(3)}). The tail RPM notches are included in the theory, and the yaw charts are shown.`, action: 'Keep using this ratio.' });
       else findings.push({ warn: true, title: 'Entered tail gear ratio does not match the measurement (check this)', body: `Tail 1x predicted from the entered ratio ${tailRatio} is ${tailInfo.predHz.toFixed(1)} Hz, but there is no strong peak within +/-1.5% of it. Drawing tail-notch theory from a wrong ratio would mislead, so the tail theory and yaw charts are not shown.`, action: 'Re-check the actual gear ratio from the pulley tooth counts and enter it again. On multi-flight logs, also check the flight buttons above - the verification runs against the currently selected flight.' });
+    }
+    if (motorRatio && motorInfo) {
+      if (motorInfo.verified) findings.push({ title: 'Motor ratio matches the measurement', body: `Motor rotation predicted from the entered ratio ${motorRatio} is ${motorInfo.predHz.toFixed(1)} Hz; the measured peak is ${motorInfo.peakF.toFixed(1)} Hz (ratio ${(motorInfo.peakF / motorInfo.predHz).toFixed(3)}). The motor-side RPM notch is included in the theory.`, action: 'Keep this ratio.' });
+      else findings.push({ warn: true, title: 'Entered motor ratio does not match the measurement (check this)', body: `Motor rotation predicted from the entered ratio ${motorRatio} is ${motorInfo.predHz.toFixed(1)} Hz, but there is no standing peak within +/-1.5% of it. Drawing motor-notch theory from a wrong ratio would mislead, so the motor theory is not included.`, action: 'Re-check the ratio from the main gear and pinion tooth counts and enter it again. On multi-flight logs, also check the flight buttons above - the verification runs against the currently selected flight.' });
     }
     // strongest peak overall (roll)
     const top = roll.peaks[0];
@@ -7406,7 +7452,7 @@ function analyze(data, opts) {
   return {
     meta: { craft: st.craft, firmware: st.firmware, rows: n, fs },
     segment: { govTarget, blockT: [tSec(bs), tSec(be)], midT: [tSec(ms), tSec(me)], headspeed, rotorHz, winS: winRows / fs, gate },
-    settings: st, axes, findings, tailInfo,
+    settings: st, axes, findings, tailInfo, motorInfo,
   };
 }
 
@@ -7426,8 +7472,12 @@ const f0 = (v) => (v === null || v === undefined || v !== v) ? '—' : Math.roun
 const f1 = (v) => (v === null || v === undefined || v !== v) ? '—' : (+v).toFixed(1);
 let bblCtx = null;
 let lastData = null, lastName = '';
-function curTail() { const v = parseFloat(($el('tail-ratio') || {}).value); return isFinite(v) && v > 1 ? v : null; }
-function analyzeNow(data) { return RFFV.analyze(data, { tailRatio: curTail() }); }
+function parseGear(id) { const raw = String(($el(id) || {}).value || '').trim(); if (!raw) return null;
+  if (raw.indexOf('/') >= 0) { const pr = raw.split('/'); const a = Number(pr[0]), b = Number(pr[1]); return (isFinite(a) && isFinite(b) && b > 0 && a / b > 1) ? a / b : null; }
+  const v = parseFloat(raw); return isFinite(v) && v > 1 ? v : null; }
+function curTail() { return parseGear('tail-ratio'); }
+function curMotor() { return parseGear('motor-ratio'); }
+function analyzeNow(data) { return RFFV.analyze(data, { tailRatio: curTail(), motorRatio: curMotor() }); }
 
 function parseCsvText(text) {
   const lines = text.split('\n'); const header = {}; let di = -1;
@@ -7458,7 +7508,7 @@ function setupCanvas(cv, h) {
   const ctx = cv.getContext('2d'); ctx.scale(dpr, dpr);
   return { ctx, W, H };
 }
-const COL = { raw: '#2563eb', adc: '#ea580c', lpf: '#3b82f6', rpm: '#22c55e', stat: '#a855f7', resid: '#f97316', harm: '#7c3aed', tail: '#0e7490', grid: '#8883', text: '#888' };
+const COL = { raw: '#2563eb', adc: '#ea580c', lpf: '#3b82f6', rpm: '#22c55e', stat: '#a855f7', resid: '#f97316', harm: '#7c3aed', tail: '#0e7490', motor: '#e11d48', grid: '#8883', text: '#888' };
 function xScale(W, pl, pr) { return (f) => pl + (f - 5) / (500 - 5) * (W - pl - pr); }
 
 function drawPSD(cv, A, rotorHz) {
@@ -7473,7 +7523,7 @@ function drawPSD(cv, A, rotorHz) {
   for (let f = 100; f <= 500; f += 100) { ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(f + '', X(f) - 8, pt + ih + 18); }
   // harmonic lines
   ctx.strokeStyle = COL.harm; ctx.fillStyle = COL.harm; ctx.setLineDash([5, 4]);
-  for (let k = 1; k <= 6; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + 'x', X(f) + 3, pt + 26); } }
+  for (let k = 1; k <= 6; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + 'x', X(f) + 3, pt + 26); } } if (A.motorHz) { ctx.strokeStyle = COL.motor; ctx.fillStyle = COL.motor; ctx.beginPath(); ctx.moveTo(X(A.motorHz), pt); ctx.lineTo(X(A.motorHz), pt + ih); ctx.stroke(); ctx.fillText('M1x', X(A.motorHz) + 3, pt + 40); }
   ctx.setLineDash([]);
   const line = (ys, col) => { ctx.strokeStyle = col; ctx.lineWidth = 1.4; ctx.beginPath(); for (let i = 0; i < A.freqs.length; i++) { const x = X(A.freqs[i]), y = Y(ys[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); } ctx.stroke(); ctx.lineWidth = 1; };
   line(A.psdR, COL.raw); line(A.psdA, COL.adc);
@@ -7502,9 +7552,9 @@ function drawStack(cv, A, rotorHz) {
   for (let i = 0; i < A.freqs.length; i++) { const x = X(A.freqs[i]), y = Y(A.empAtt[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
   ctx.stroke(); ctx.lineWidth = 1;
   ctx.strokeStyle = COL.harm; ctx.fillStyle = COL.harm; ctx.setLineDash([5, 4]);
-  for (let k = 1; k <= 6; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + 'x', X(f) + 3, pt + 26); } }
+  for (let k = 1; k <= 6; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + 'x', X(f) + 3, pt + 26); } } if (A.motorHz) { ctx.strokeStyle = COL.motor; ctx.fillStyle = COL.motor; ctx.beginPath(); ctx.moveTo(X(A.motorHz), pt); ctx.lineTo(X(A.motorHz), pt + ih); ctx.stroke(); ctx.fillText('M1x', X(A.motorHz) + 3, pt + 40); }
   ctx.setLineDash([]);
-  const items = [[COL.lpf, 'LPF (theory)'], [COL.rpm, (A.hasTail ? 'RPM notch, main + tail (theory)' : 'RPM notch, main rotor (theory)')], [COL.stat, 'Static notch (theory)'], [COL.resid, 'Dynamic + other (residual, est.)'], ['#111827', 'Measured total attenuation']];
+  const items = [[COL.lpf, 'LPF (theory)'], [COL.rpm, ('RPM notch - main' + (A.hasTail ? ' + tail' : '') + (A.motorHz ? ' + motor' : '') + ' (theory)')], [COL.stat, 'Static notch (theory)'], [COL.resid, 'Dynamic + other (residual, est.)'], ['#111827', 'Measured total attenuation']];
   let ly = pt + ih - items.length * 16 - 4;
   for (const [c, t] of items) { ctx.fillStyle = c; ctx.fillRect(pl + iw - 268, ly - 9, 14, 9); ctx.fillStyle = COL.text; ctx.fillText(t, pl + iw - 248, ly); ly += 16; }
   ctx.fillStyle = COL.text; ctx.fillText('Attenuation (dB) - further down = more removed', 4, pt - 10);
@@ -7530,7 +7580,7 @@ function render(r, fileName) {
   const s = r.settings;
   html += `<h3>Assumptions and how to read this</h3>
   <div class="verdict v-na"><p>Filter settings (as declared in the header): LPF1 ${f0(s.lpf1Hz)} Hz (type ${f0(s.lpf1Type)}) / LPF2 ${f0(s.lpf2Hz)} Hz (type ${f0(s.lpf2Type)}) / static notch ${esc(JSON.stringify(s.notchHz))} Hz / dynamic notch ${f0(s.dynCount)} notches, Q ${f1(s.dynQ / 10)}, ${f0(s.dynMin)}-${f0(s.dynMax)} Hz / RPM preset ${f0(s.rpmPreset)}, min ${f0(s.rpmMinHz)} Hz</p>
-  <p>The gap between the blue and orange lines (upper chart) is the black line in the lower chart: the measured total attenuation. Of the breakdown, LPF, main-rotor RPM notch and static notch are computed from theory; everything else (dynamic notch, tail/motor RPM notches, model error) is estimated as the residual. The tail/motor side cannot be separated because the gear ratios are not in the Blackbox header. Theory contributions are capped at the measured total (an instantaneous notch centre goes below -60 dB, but a segment-averaged measurement cannot see that deep). The filter rate is assumed to be 4000 Hz (negligible effect on magnitudes below 500 Hz). If a tail gear ratio is entered, the tail RPM notches are included in the theory (green) and the yaw charts are shown - but only when the entered ratio matches a strong measured peak.</p></div>`;
+  <p>The gap between the blue and orange lines (upper chart) is the black line in the lower chart: the measured total attenuation. Of the breakdown, LPF, main-rotor RPM notch and static notch are computed from theory; everything else (dynamic notch, tail/motor RPM notches, model error) is estimated as the residual. The gear ratios are not in the Blackbox header, so the tail/motor notches are included in the theory only for a ratio you enter that matches a measured peak (anything not entered or not matching stays in the residual). Theory contributions are capped at the measured total (an instantaneous notch centre goes below -60 dB, but a segment-averaged measurement cannot see that deep). The filter rate is assumed to be 4000 Hz (negligible effect on magnitudes below 500 Hz). If a tail gear ratio is entered, the tail RPM notches are included in the theory (green) and the yaw charts are shown - but only when the entered ratio matches a strong measured peak. The same applies to the motor ratio and the motor-side RPM notch.</p></div>`;
   $el('report').innerHTML = html;
   $el('report-wrap').style.display = '';
   for (const A of r.axes) { drawPSD($el('psd-' + A.name), A, r.segment.rotorHz); drawStack($el('att-' + A.name), A, r.segment.rotorHz); }
@@ -7573,7 +7623,9 @@ $el('print').addEventListener('click', () => window.print());
 let tailTimer = null;
 const reRun = () => { if (lastData) { try { render(analyzeNow(lastData), lastName); $el('status').textContent = ''; } catch (e) { $el('report-wrap').style.display = 'none'; $el('status').textContent = 'Could not analyze: ' + e.message; } } };
 $el('tail-ratio').addEventListener('change', reRun);
+$el('motor-ratio').addEventListener('change', reRun);
 $el('tail-ratio').addEventListener('input', () => { clearTimeout(tailTimer); tailTimer = setTimeout(reRun, 350); });
+$el('motor-ratio').addEventListener('input', () => { clearTimeout(tailTimer); tailTimer = setTimeout(reRun, 350); });
 })();
 
 </script>
