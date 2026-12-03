@@ -66,7 +66,7 @@
 
 <footer>
   <p>How to read the findings: every number comes from this log's own measurements. Change one thing at a time and compare before/after with a new log.</p>
-  <p>Decoding uses the Rotorflight Blackbox Explorer parser itself (rotorflight-blackbox release/2.3.0, GPL). Filter View v0.3 (EN)</p>
+  <p>Decoding uses the Rotorflight Blackbox Explorer parser itself (rotorflight-blackbox release/2.3.0, GPL). Filter View v0.4 (EN)</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7120,6 +7120,32 @@ function welch(x, fs, nperseg) {
   return { freqs, psd };
 }
 
+
+// Cross-spectrum group delay (RAW -> ADC), median over 5-20 Hz bins with strong coherence
+function crossDelay(x, y, fs, nperseg) {
+  nperseg = nperseg || 4096;
+  const hop = nperseg >> 1, nb = nperseg / 2 + 1;
+  const win = new Float64Array(nperseg);
+  for (let i = 0; i < nperseg; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (nperseg - 1));
+  const sr = new Float64Array(nb), si = new Float64Array(nb);
+  const xr = new Float64Array(nperseg), xi = new Float64Array(nperseg), yr = new Float64Array(nperseg), yi = new Float64Array(nperseg);
+  let nseg = 0;
+  for (let s0 = 0; s0 + nperseg <= x.length; s0 += hop) {
+    let mx = 0, my = 0; for (let i = 0; i < nperseg; i++) { mx += x[s0 + i]; my += y[s0 + i]; } mx /= nperseg; my /= nperseg;
+    for (let i = 0; i < nperseg; i++) { xr[i] = (x[s0 + i] - mx) * win[i]; xi[i] = 0; yr[i] = (y[s0 + i] - my) * win[i]; yi[i] = 0; }
+    fft(xr, xi); fft(yr, yi);
+    for (let k = 0; k < nb; k++) { sr[k] += xr[k] * yr[k] + xi[k] * yi[k]; si[k] += xr[k] * yi[k] - xi[k] * yr[k]; }
+    nseg++;
+  }
+  if (!nseg) return NaN;
+  const band = [];
+  let mx2 = 0;
+  for (let k = 0; k < nb; k++) { const f = k * fs / nperseg; if (f < 5 || f > 20) continue; const m = Math.hypot(sr[k], si[k]); band.push([k, f, m]); if (m > mx2) mx2 = m; }
+  const ds = [];
+  for (const [k, f, m] of band) { if (m < 0.25 * mx2) continue; ds.push(-Math.atan2(si[k], sr[k]) / (2 * Math.PI * f) * 1000); }
+  return ds.length ? medianOf(ds) : NaN;
+}
+
 function smoothDb(v) { // median 5 + moving average 11 (same recipe as the Python prototype)
   const med = new Float64Array(v.length);
   for (let i = 0; i < v.length; i++) {
@@ -7380,7 +7406,13 @@ function analyze(data, opts) {
       statAtt[i] = Math.min(Math.max(0, -stat[i]), Math.max(0, empAtt[i] - lpfAtt[i] - rpmAtt[i]));
       residAtt[i] = Math.max(0, empAtt[i] - lpfAtt[i] - rpmAtt[i] - statAtt[i]);
     }
-    axes.push({ ax, name: axNames[ax], freqs, psdR, psdA, empAtt, lpfAtt, rpmAtt, statAtt, residAtt, peaks: peaks.slice(0, 8), rpmMain, hasTail: !!(tailInfo && tailInfo.verified), tailHz: (tailInfo && tailInfo.verified) ? rotorHz * tailRatio : 0, motorHz: (motorInfo && motorInfo.verified) ? rotorHz * motorRatio : 0 });
+    const delayMs = crossDelay(get('gyroRAW[' + ax + ']').slice(ms, me), get('gyroADC[' + ax + ']').slice(ms, me), fs, nperseg);
+    let floorRms = NaN; { let a2 = 0; const df = freqs.length > 1 ? freqs[1] - freqs[0] : 0; for (let i = 0; i < freqs.length; i++) if (freqs[i] >= 200) a2 += Math.pow(10, psdA[i] / 10) * df; floorRms = Math.sqrt(a2); }
+    let residC = NaN, residS = NaN;
+    if (rotorHz > 0) { let sc = 0, nc = 0, ss2 = 0, ns = 0;
+      for (let i = 0; i < F.length; i++) for (const h of [1, 2]) { const d = Math.abs(F[i] - h * rotorHz); if (d <= 0.5) { sc += residAtt[i]; nc++; } else if (d >= 3 && d <= 8) { ss2 += residAtt[i]; ns++; } }
+      if (nc) residC = sc / nc; if (ns) residS = ss2 / ns; }
+    axes.push({ ax, name: axNames[ax], freqs, psdR, psdA, empAtt, lpfAtt, rpmAtt, statAtt, residAtt, peaks: peaks.slice(0, 8), delayMs, floorRms, residC, residS, rpmMain, hasTail: !!(tailInfo && tailInfo.verified), tailHz: (tailInfo && tailInfo.verified) ? rotorHz * tailRatio : 0, motorHz: (motorInfo && motorInfo.verified) ? rotorHz * motorRatio : 0 });
   }
 
   // findings
@@ -7449,10 +7481,51 @@ function analyze(data, opts) {
   }
   if (!gate.bad) findings.push({ title: 'How to change settings (applies to everything)', body: 'Change one thing at a time. Touch nothing else, log another flight in the same bank with the same flying style, and compare before/after with this graph.', action: 'Even if several candidates appear, test only the top one.' });
 
+  // ---------- checklist (First Check style: OK and not-measurable items included) ----------
+  const checklist = [];
+  const f1v = (v) => isFinite(v) ? v.toFixed(1) : '—';
+  const benchItems = [
+    { st: 'bench', title: 'Where the dynamic notches actually sit', text: 'Their center frequencies are not recorded in the log. The shape of the residual (orange) is as far as estimation goes. Judge reducing their count by whether the residual hugs the shoulders of the lines or spreads broadband.' },
+    { st: 'bench', title: 'Servo jitter and heat', text: 'Not measurable from a log. Check servo buzz and temperature by touch after a flight. Airframes with a high filtered noise floor show this first.' },
+    { st: 'bench', title: 'Feel (stops, delay)', text: 'Not in the numbers. Pair the measured delay and noise floor with your own feel and the next setup decision gets faster.' }
+  ];
+  if (gate.bad) {
+    checklist.push({ st: 'warn', title: 'Measured items are withheld for this flight', text: 'The headspeed was not stable, so measured items (delay, noise floor, residual split) are held back. The bench-check items below apply regardless of the flight.' });
+  } else if (roll) {
+    checklist.push({ st: 'info', title: 'Filter delay (group delay, 5-20 Hz)', text: axes.map(A => `${A.name} ${f1v(A.delayMs)} ms`).join(' / ') + '. Raising the LPF cuts delay but raises the noise floor. Compare this value before and after a settings change.' });
+    checklist.push({ st: 'info', title: 'Filtered noise floor (RMS, 200-500 Hz)', text: axes.map(A => `${A.name} ${f1v(A.floorRms)} deg/s`).join(' / ') + '. When high it shows up as D-term noise and servo jitter. This is the input for deciding whether to lower the LPF.' });
+    const cR = roll.residC, sR = roll.residS;
+    if (isFinite(cR) && isFinite(sR)) {
+      if (cR >= 4) checklist.push({ st: 'warn', title: 'RPM notches: residual at the centers too', text: `Roll 1x/2x center residual averages ${f1v(cR)} dB, shoulders (+/-3-8 Hz) ${f1v(sR)} dB. There may be room in notch depth or placement. Check the headspeed scale (finding above) first, then consider Q.` });
+      else if (sR > cR + 1) checklist.push({ st: 'ok', title: 'RPM notches: centers saturated, the rest is shoulders', text: `Roll 1x/2x center residual averages ${f1v(cR)} dB, shoulders (+/-3-8 Hz) ${f1v(sR)} dB. The centers are essentially explained by theory; what remains is the skirt smeared by headspeed wander. Strengthening here means width (lower Q), not depth.` });
+      else if (cR > 1) checklist.push({ st: 'info', title: 'RPM notches: moderate residual at the centers', text: `Roll 1x/2x center residual averages ${f1v(cR)} dB, shoulders (+/-3-8 Hz) ${f1v(sR)} dB. The theory fixes the notches at the mean headspeed, so part of the near-center residual is the RPM notches' own tracking error. This value alone does not prove the notches are too shallow.` });
+      else checklist.push({ st: 'ok', title: 'RPM notches: center and shoulder residuals are small', text: `Roll 1x/2x center residual averages ${f1v(cR)} dB, shoulders ${f1v(sR)} dB. No reason to add filtering in this region.` });
+    }
+    if (!tailRatio && !motorRatio) {
+      checklist.push({ st: 'info', title: 'Tail / motor separation', text: 'No gear ratios entered, so the tail and motor notch shares sit inside the orange residual. Enter the ratios and the verified share moves to the green theory, making the residual read correctly.' });
+    } else {
+      if (tailRatio) checklist.push(tailInfo.verified ? { st: 'ok', title: 'Tail notch separation', text: 'Verified. The tail share is in the green theory.' } : { st: 'warn', title: 'Tail notch separation', text: 'The entered ratio did not match the measurement, so the tail share stays inside the residual.' });
+      if (motorRatio) checklist.push(motorInfo.verified ? { st: 'ok', title: 'Motor notch separation', text: 'Verified (peak + notch signature). The motor share is in the green theory.' } : { st: 'warn', title: 'Motor notch separation', text: 'The entered ratio did not match the measurement, so the motor share stays inside the residual.' });
+      if (!tailRatio || !motorRatio) checklist.push({ st: 'info', title: 'The side you did not enter', text: 'The notch share of the side without a ratio stays inside the orange residual.' });
+    }
+    if (st.notchHz.some(v => v > 0)) {
+      checklist.push({ st: 'info', title: 'Static notch', text: `ON (${st.notchHz.filter(v => v > 0).join(', ')} Hz). It is only for peaks that do not follow the headspeed. A peak that moves with RPM belongs to the RPM notches.` });
+    } else {
+      const harm = [1, 2, 3, 4, 5, 6].map(h => h * rotorHz);
+      if (tailInfo && tailInfo.verified) { harm.push(tailInfo.predHz, tailInfo.predHz * 2); }
+      if (motorInfo && motorInfo.verified) harm.push(motorInfo.predHz);
+      const stray = roll.peaks.find(pk => pk.f > 60 && harm.every(h => Math.abs(pk.f / h - 1) > 0.05));
+      if (stray) checklist.push({ st: 'warn', title: 'Static notch is OFF, but a fixed-frequency candidate exists', text: `The peak near ${stray.f.toFixed(0)} Hz matches no main/tail/motor harmonic. If it appears at the same frequency across flights and banks, it is a static-notch candidate (one log cannot tell whether it follows the headspeed, so this is not a verdict).` });
+      else checklist.push({ st: 'ok', title: 'Static notch is OFF', text: 'No prominent fixed-frequency peak that ignores the headspeed is visible, so this is fine as-is.' });
+    }
+    benchItems.splice(1, 0, { st: 'bench', title: 'A leftover 1x is mechanical first', text: 'If the filtered 1x stands out from its surroundings, check blade balance and tracking before chasing it with filters (see the 1x finding above).' });
+  }
+  for (const bItem of benchItems) checklist.push(bItem);
+
   return {
     meta: { craft: st.craft, firmware: st.firmware, rows: n, fs },
     segment: { govTarget, blockT: [tSec(bs), tSec(be)], midT: [tSec(ms), tSec(me)], headspeed, rotorHz, winS: winRows / fs, gate },
-    settings: st, axes, findings, tailInfo, motorInfo,
+    settings: st, axes, findings, checklist, tailInfo, motorInfo,
   };
 }
 
@@ -7577,6 +7650,11 @@ function render(r, fileName) {
   r.findings.forEach((fd, i) => {
     html += `<div class="finding${fd.warn ? ' warn' : ''}"><p><span class="badge b-fact">${i + 1}</span><strong>${esc(fd.title)}</strong></p><p>${esc(fd.body)}</p>${fd.action ? `<p class="action">-> Next step: ${esc(fd.action)}</p>` : ''}</div>`;
   });
+  if (r.checklist && r.checklist.length) {
+    const chip = { ok: ['OK', '#15803d'], warn: ['Check', '#b91c1c'], info: ['Note', '#475569'], bench: ['Bench check', '#0e7490'] };
+    html += '<h3>Checklist (including OK and not-measurable items)</h3>';
+    r.checklist.forEach((c) => { const cp = chip[c.st] || chip.info; html += `<div class="finding"><p><span class="badge" style="background:${cp[1]};color:#fff">${cp[0]}</span><strong>${esc(c.title)}</strong></p><p>${esc(c.text)}</p></div>`; });
+  }
   const s = r.settings;
   html += `<h3>Assumptions and how to read this</h3>
   <div class="verdict v-na"><p>Filter settings (as declared in the header): LPF1 ${f0(s.lpf1Hz)} Hz (type ${f0(s.lpf1Type)}) / LPF2 ${f0(s.lpf2Hz)} Hz (type ${f0(s.lpf2Type)}) / static notch ${esc(JSON.stringify(s.notchHz))} Hz / dynamic notch ${f0(s.dynCount)} notches, Q ${f1(s.dynQ / 10)}, ${f0(s.dynMin)}-${f0(s.dynMax)} Hz / RPM preset ${f0(s.rpmPreset)}, min ${f0(s.rpmMinHz)} Hz</p>

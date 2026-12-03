@@ -66,7 +66,7 @@
 
 <footer>
   <p>読み方： <span class="badge b-fact">確実</span> 実測した事実 ／ <span class="badge b-maybe">可能性</span> ログからの解釈（要テストフライトで確認）。推奨は一度に1つだけ変更し、変更前後のログで比べるのが前提です。このツールは「自分のログで何が起きているか分かるまで」の入口版で、フライトの狙いや体感までは判断しません。</p>
-  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.3</p>
+  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.4</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7120,6 +7120,32 @@ function welch(x, fs, nperseg) {
   return { freqs, psd };
 }
 
+
+// Cross-spectrum group delay (RAW -> ADC), median over 5-20 Hz bins with strong coherence
+function crossDelay(x, y, fs, nperseg) {
+  nperseg = nperseg || 4096;
+  const hop = nperseg >> 1, nb = nperseg / 2 + 1;
+  const win = new Float64Array(nperseg);
+  for (let i = 0; i < nperseg; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (nperseg - 1));
+  const sr = new Float64Array(nb), si = new Float64Array(nb);
+  const xr = new Float64Array(nperseg), xi = new Float64Array(nperseg), yr = new Float64Array(nperseg), yi = new Float64Array(nperseg);
+  let nseg = 0;
+  for (let s0 = 0; s0 + nperseg <= x.length; s0 += hop) {
+    let mx = 0, my = 0; for (let i = 0; i < nperseg; i++) { mx += x[s0 + i]; my += y[s0 + i]; } mx /= nperseg; my /= nperseg;
+    for (let i = 0; i < nperseg; i++) { xr[i] = (x[s0 + i] - mx) * win[i]; xi[i] = 0; yr[i] = (y[s0 + i] - my) * win[i]; yi[i] = 0; }
+    fft(xr, xi); fft(yr, yi);
+    for (let k = 0; k < nb; k++) { sr[k] += xr[k] * yr[k] + xi[k] * yi[k]; si[k] += xr[k] * yi[k] - xi[k] * yr[k]; }
+    nseg++;
+  }
+  if (!nseg) return NaN;
+  const band = [];
+  let mx2 = 0;
+  for (let k = 0; k < nb; k++) { const f = k * fs / nperseg; if (f < 5 || f > 20) continue; const m = Math.hypot(sr[k], si[k]); band.push([k, f, m]); if (m > mx2) mx2 = m; }
+  const ds = [];
+  for (const [k, f, m] of band) { if (m < 0.25 * mx2) continue; ds.push(-Math.atan2(si[k], sr[k]) / (2 * Math.PI * f) * 1000); }
+  return ds.length ? medianOf(ds) : NaN;
+}
+
 function smoothDb(v) { // median 5 + moving average 11 (same recipe as the Python prototype)
   const med = new Float64Array(v.length);
   for (let i = 0; i < v.length; i++) {
@@ -7380,7 +7406,13 @@ function analyze(data, opts) {
       statAtt[i] = Math.min(Math.max(0, -stat[i]), Math.max(0, empAtt[i] - lpfAtt[i] - rpmAtt[i]));
       residAtt[i] = Math.max(0, empAtt[i] - lpfAtt[i] - rpmAtt[i] - statAtt[i]);
     }
-    axes.push({ ax, name: axNames[ax], freqs, psdR, psdA, empAtt, lpfAtt, rpmAtt, statAtt, residAtt, peaks: peaks.slice(0, 8), rpmMain, hasTail: !!(tailInfo && tailInfo.verified), tailHz: (tailInfo && tailInfo.verified) ? rotorHz * tailRatio : 0, motorHz: (motorInfo && motorInfo.verified) ? rotorHz * motorRatio : 0 });
+    const delayMs = crossDelay(get('gyroRAW[' + ax + ']').slice(ms, me), get('gyroADC[' + ax + ']').slice(ms, me), fs, nperseg);
+    let floorRms = NaN; { let a2 = 0; const df = freqs.length > 1 ? freqs[1] - freqs[0] : 0; for (let i = 0; i < freqs.length; i++) if (freqs[i] >= 200) a2 += Math.pow(10, psdA[i] / 10) * df; floorRms = Math.sqrt(a2); }
+    let residC = NaN, residS = NaN;
+    if (rotorHz > 0) { let sc = 0, nc = 0, ss2 = 0, ns = 0;
+      for (let i = 0; i < F.length; i++) for (const h of [1, 2]) { const d = Math.abs(F[i] - h * rotorHz); if (d <= 0.5) { sc += residAtt[i]; nc++; } else if (d >= 3 && d <= 8) { ss2 += residAtt[i]; ns++; } }
+      if (nc) residC = sc / nc; if (ns) residS = ss2 / ns; }
+    axes.push({ ax, name: axNames[ax], freqs, psdR, psdA, empAtt, lpfAtt, rpmAtt, statAtt, residAtt, peaks: peaks.slice(0, 8), delayMs, floorRms, residC, residS, rpmMain, hasTail: !!(tailInfo && tailInfo.verified), tailHz: (tailInfo && tailInfo.verified) ? rotorHz * tailRatio : 0, motorHz: (motorInfo && motorInfo.verified) ? rotorHz * motorRatio : 0 });
   }
 
   // findings
@@ -7449,10 +7481,51 @@ function analyze(data, opts) {
   }
   if (!gate.bad) findings.push({ title: '設定変更の手順（共通）', body: '変更は一度に1つだけ。他は一切触らず、同じバンク・同じ飛ばし方でもう1本ログを取り、このグラフで変更前後を比べます。', action: '候補が複数あっても、試すのは一番上の1つだけ。' });
 
+  // ---------- checklist (First Check style: OK and not-measurable items included) ----------
+  const checklist = [];
+  const f1v = (v) => isFinite(v) ? v.toFixed(1) : '—';
+  const benchItems = [
+    { st: 'bench', title: 'ダイナミックノッチの実配置', text: '中心周波数はログに記録されません。残差（オレンジ）の分布が推定の限界です。数を減らす判断は、残差が山の肩に寄っているか、広帯域に広がっているかで見ます。' },
+    { st: 'bench', title: 'サーボの jitter・発熱', text: 'ログでは測れません。フライト後にサーボの鳴きや発熱を触って確認します。フィルター後の床ノイズが高い機体ほど出やすい項目です。' },
+    { st: 'bench', title: 'フィーリング（止まり・遅延感）', text: '数値には出ません。遅延と床ノイズの実測値を自分の感覚と突き合わせておくと、次回の設定判断が速くなります。' }
+  ];
+  if (gate.bad) {
+    checklist.push({ st: 'warn', title: '実測項目はこのフライトでは判定しません', text: '回転数が安定していないため、遅延・床ノイズ・残差の配分といった実測項目は保留にします。下の「実機で確認」項目だけはフライトによらず有効です。' });
+  } else if (roll) {
+    checklist.push({ st: 'info', title: 'フィルターの遅延（群遅延 5–20 Hz）', text: axes.map(A => `${A.name} ${f1v(A.delayMs)} ms`).join(' / ') + '。LPF を上げると遅延は減りますが床ノイズが増えます。設定変更の前後でこの値を比べるのが物差しです。' });
+    checklist.push({ st: 'info', title: 'フィルター後の床ノイズ（200–500 Hz の RMS）', text: axes.map(A => `${A.name} ${f1v(A.floorRms)} deg/s`).join(' / ') + '。高いと D 項のノイズとサーボ jitter に出ます。LPF を下げるかどうかの判断材料です。' });
+    const cR = roll.residC, sR = roll.residS;
+    if (isFinite(cR) && isFinite(sR)) {
+      if (cR >= 4) checklist.push({ st: 'warn', title: 'RPMノッチ：中心にも残差があります', text: `ロール 1×/2× の中心の残差は平均 ${f1v(cR)} dB、肩（±3–8 Hz）は ${f1v(sR)} dB。ノッチの深さか配置に余地がある可能性があります。まず回転数の物差し（上の所見）を確認してから Q の変更を検討します。` });
+      else if (sR > cR + 1) checklist.push({ st: 'ok', title: 'RPMノッチ：中心は飽和、残りは肩', text: `ロール 1×/2× の中心の残差は平均 ${f1v(cR)} dB、肩（±3–8 Hz）は ${f1v(sR)} dB。中心は理論でほぼ説明できていて、残りは回転数の揺れで広がった裾です。強めるなら深さ（Q を上げる）より幅（Q を下げる）の話になります。` });
+      else if (cR > 1) checklist.push({ st: 'info', title: 'RPMノッチ：中心の残差は中程度です', text: `ロール 1×/2× の中心の残差は平均 ${f1v(cR)} dB、肩（±3–8 Hz）は ${f1v(sR)} dB。理論は平均回転数にノッチを固定して計算するため、中心付近の残差には RPM ノッチ自身の追従誤差も混ざります。この値だけでは深さ不足とは断定できません。` });
+      else checklist.push({ st: 'ok', title: 'RPMノッチ：中心と肩の残差は小さめです', text: `ロール 1×/2× の中心の残差は平均 ${f1v(cR)} dB、肩は ${f1v(sR)} dB。この領域でフィルターを重くする理由は見当たりません。` });
+    }
+    if (!tailRatio && !motorRatio) {
+      checklist.push({ st: 'info', title: 'テール／モーターの切り分け', text: 'ギア比が未入力のため、テールとモーターのノッチ分はオレンジ（残差）の内数です。比を入れると、その分が緑（理論）に分かれて残差の読みが正確になります。' });
+    } else {
+      if (tailRatio) checklist.push(tailInfo.verified ? { st: 'ok', title: 'テールノッチの切り分け', text: '照合済み。テール分は緑（理論）に入っています。' } : { st: 'warn', title: 'テールノッチの切り分け', text: '入力比が実測と合わなかったため、テール分は残差の内数のままです。' });
+      if (motorRatio) checklist.push(motorInfo.verified ? { st: 'ok', title: 'モーターノッチの切り分け', text: '照合済み（ピーク＋ノッチの刻み）。モーター分は緑（理論）に入っています。' } : { st: 'warn', title: 'モーターノッチの切り分け', text: '入力比が実測と合わなかったため、モーター分は残差の内数のままです。' });
+      if (!tailRatio || !motorRatio) checklist.push({ st: 'info', title: '未入力側のノッチ分', text: '入力していない側のノッチ分はオレンジ（残差）の内数のままです。' });
+    }
+    if (st.notchHz.some(v => v > 0)) {
+      checklist.push({ st: 'info', title: '静的ノッチ', text: `ON（${st.notchHz.filter(v => v > 0).join(', ')} Hz）。回転数に追従しない固定の山専用です。山が回転数について動くなら RPM ノッチ側の担当です。` });
+    } else {
+      const harm = [1, 2, 3, 4, 5, 6].map(h => h * rotorHz);
+      if (tailInfo && tailInfo.verified) { harm.push(tailInfo.predHz, tailInfo.predHz * 2); }
+      if (motorInfo && motorInfo.verified) harm.push(motorInfo.predHz);
+      const stray = roll.peaks.find(pk => pk.f > 60 && harm.every(h => Math.abs(pk.f / h - 1) > 0.05));
+      if (stray) checklist.push({ st: 'warn', title: '静的ノッチは OFF、ただし固定周波数の山の候補があります', text: `約 ${stray.f.toFixed(0)} Hz の山はメイン／テール／モーターの倍音と合いません。この山がフライトやバンクによらず同じ周波数に出るなら静的ノッチの候補です（1本のログでは回転数に追従するか判断できないため、断定はしません）。` });
+      else checklist.push({ st: 'ok', title: '静的ノッチは OFF', text: '回転数に追従しない目立った固定周波数の山は見当たらないため、現状で問題ありません。' });
+    }
+    benchItems.splice(1, 0, { st: 'bench', title: '1× の残りはメカ側が先', text: 'フィルター後の 1× が周囲より目立つ場合、フィルターで追わずにブレードのバランス／トラッキングを先に点検します（所見の 1× の項目と合わせて見ます）。' });
+  }
+  for (const bItem of benchItems) checklist.push(bItem);
+
   return {
     meta: { craft: st.craft, firmware: st.firmware, rows: n, fs },
     segment: { govTarget, blockT: [tSec(bs), tSec(be)], midT: [tSec(ms), tSec(me)], headspeed, rotorHz, winS: winRows / fs, gate },
-    settings: st, axes, findings, tailInfo, motorInfo,
+    settings: st, axes, findings, checklist, tailInfo, motorInfo,
   };
 }
 
@@ -7577,6 +7650,11 @@ function render(r, fileName) {
   r.findings.forEach((fd, i) => {
     html += `<div class="finding${fd.warn ? ' warn' : ''}"><p><span class="badge b-fact">${i + 1}</span><strong>${esc(fd.title)}</strong></p><p>${esc(fd.body)}</p>${fd.action ? `<p class="action">→ 次の一手：${esc(fd.action)}</p>` : ''}</div>`;
   });
+  if (r.checklist && r.checklist.length) {
+    const chip = { ok: ['OK', '#15803d'], warn: ['注意', '#b91c1c'], info: ['参考', '#475569'], bench: ['実機で確認', '#0e7490'] };
+    html += '<h3>チェックリスト（問題なし・実測できない項目も含む）</h3>';
+    r.checklist.forEach((c) => { const cp = chip[c.st] || chip.info; html += `<div class="finding"><p><span class="badge" style="background:${cp[1]};color:#fff">${cp[0]}</span><strong>${esc(c.title)}</strong></p><p>${esc(c.text)}</p></div>`; });
+  }
   const s = r.settings;
   html += `<h3>前提と読み方</h3>
   <div class="verdict v-na"><p>フィルター設定（ヘッダー申告）: LPF1 ${f0(s.lpf1Hz)} Hz（タイプ ${f0(s.lpf1Type)}）／ LPF2 ${f0(s.lpf2Hz)} Hz（タイプ ${f0(s.lpf2Type)}）／ 静的ノッチ ${esc(JSON.stringify(s.notchHz))} Hz ／ ダイナミックノッチ ${f0(s.dynCount)} 個・Q ${f1(s.dynQ / 10)}・${f0(s.dynMin)}〜${f0(s.dynMax)} Hz ／ RPMプリセット ${f0(s.rpmPreset)}・最小 ${f0(s.rpmMinHz)} Hz</p>
