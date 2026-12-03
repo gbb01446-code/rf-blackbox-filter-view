@@ -36,6 +36,7 @@
   button { font-size: .95rem; padding: 7px 16px; border-radius: 8px; border: 1px solid #8888; background: transparent; color: inherit; cursor: pointer; }
   footer { margin-top: 48px; font-size: .8rem; opacity: .65; }
   @media print { #drop, #controls, button { display: none; } body { max-width: none; } }
+#log-picker button.sel { font-weight: bold; border: 2px solid #2563eb; }
 </style>
 </head>
 <body>
@@ -7333,7 +7334,7 @@ function analyze(data, opts) {
     }
     if (tailRatio && tailInfo) {
       if (tailInfo.verified) findings.push({ title: 'テールギア比は実測と一致しています', body: `入力比 ${tailRatio} から予測されるテール 1× は ${tailInfo.predHz.toFixed(1)} Hz、実測の強いピークは ${tailInfo.peakF.toFixed(1)} Hz（比率 ${((tailInfo.peakF / tailInfo.predHz)).toFixed(3)}）。テール側 RPM ノッチを理論に含め、ヨーのグラフも表示しています。`, action: 'この比のまま使う。' });
-      else findings.push({ title: '入力したテールギア比と実測が合いません（要確認）', body: `入力比 ${tailRatio} から予測されるテール 1× は ${tailInfo.predHz.toFixed(1)} Hz ですが、その近く（±1.5%）に強いピークがありません。間違った比でテールノッチの理論を描くと誤解を招くため、テール理論とヨーのグラフは出していません。`, action: 'プーリーの歯数から実際のギア比を確認し直して、もう一度入力する。' });
+      else findings.push({ title: '入力したテールギア比と実測が合いません（要確認）', body: `入力比 ${tailRatio} から予測されるテール 1× は ${tailInfo.predHz.toFixed(1)} Hz ですが、その近く（±1.5%）に強いピークがありません。間違った比でテールノッチの理論を描くと誤解を招くため、テール理論とヨーのグラフは出していません。`, action: 'プーリーの歯数から実際のギア比を確認し直して、もう一度入力する。複数フライト入りのログでは、上のボタンで対象フライトが合っているかも確認する（検証は選択中のフライトに対して行われます）。' });
     }
     // strongest peak overall (roll)
     const top = roll.peaks[0];
@@ -7515,12 +7516,13 @@ async function handle(file) {
       const logs = bblCtx.logs.filter(l => !l.error);
       if (!logs.length) throw new Error('読めるログがありません: ' + (bblCtx.logs[0] && bblCtx.logs[0].error || ''));
       const pick = $el('log-picker');
-      pick.innerHTML = logs.length > 1 ? 'ログ: ' + logs.map(l => `<button data-log="${l.log}">#${l.log + 1} ${esc(l.craft || '')} ${f0(l.durationS)}秒</button>`).join(' ') : '';
+      let defLog = logs[0]; for (const l of logs) if ((l.durationS || 0) > (defLog.durationS || 0)) defLog = l;
+      pick.innerHTML = logs.length > 1 ? 'ログ: ' + logs.map(l => `<button data-log="${l.log}"${l === defLog ? ' class="sel"' : ''}>#${l.log + 1} ${esc(l.craft || '')} ${f0(l.durationS)}秒</button>`).join(' ') : '';
       pick.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
-        try { lastData = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, +b.dataset.log); render(analyzeNow(lastData), file.name); status.textContent = ''; }
+        try { lastData = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, +b.dataset.log); pick.querySelectorAll('button').forEach(x => x.classList.toggle('sel', x === b)); render(analyzeNow(lastData), file.name); status.textContent = ''; }
         catch (e) { status.textContent = '解析できませんでした: ' + e.message; }
       }));
-      data = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, logs[0].log);
+      data = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, defLog.log);
     }
     lastData = data; lastName = file.name;
     render(analyzeNow(data), file.name);

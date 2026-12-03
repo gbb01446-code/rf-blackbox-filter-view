@@ -36,6 +36,7 @@
   button { font-size: .95rem; padding: 7px 16px; border-radius: 8px; border: 1px solid #8888; background: transparent; color: inherit; cursor: pointer; }
   footer { margin-top: 48px; font-size: .8rem; opacity: .65; }
   @media print { #drop, #controls, button { display: none; } body { max-width: none; } }
+#log-picker button.sel { font-weight: bold; border: 2px solid #2563eb; }
 </style>
 </head>
 <body>
@@ -7333,7 +7334,7 @@ function analyze(data, opts) {
     }
     if (tailRatio && tailInfo) {
       if (tailInfo.verified) findings.push({ title: 'Tail gear ratio matches the measurement', body: `Tail 1x predicted from the entered ratio ${tailRatio} is ${tailInfo.predHz.toFixed(1)} Hz; the strong measured peak is at ${tailInfo.peakF.toFixed(1)} Hz (ratio ${(tailInfo.peakF / tailInfo.predHz).toFixed(3)}). The tail RPM notches are included in the theory, and the yaw charts are shown.`, action: 'Keep using this ratio.' });
-      else findings.push({ title: 'Entered tail gear ratio does not match the measurement (check this)', body: `Tail 1x predicted from the entered ratio ${tailRatio} is ${tailInfo.predHz.toFixed(1)} Hz, but there is no strong peak within +/-1.5% of it. Drawing tail-notch theory from a wrong ratio would mislead, so the tail theory and yaw charts are not shown.`, action: 'Re-check the actual gear ratio from the pulley tooth counts and enter it again.' });
+      else findings.push({ title: 'Entered tail gear ratio does not match the measurement (check this)', body: `Tail 1x predicted from the entered ratio ${tailRatio} is ${tailInfo.predHz.toFixed(1)} Hz, but there is no strong peak within +/-1.5% of it. Drawing tail-notch theory from a wrong ratio would mislead, so the tail theory and yaw charts are not shown.`, action: 'Re-check the actual gear ratio from the pulley tooth counts and enter it again. On multi-flight logs, also check the flight buttons above - the verification runs against the currently selected flight.' });
     }
     // strongest peak overall (roll)
     const top = roll.peaks[0];
@@ -7515,12 +7516,13 @@ async function handle(file) {
       const logs = bblCtx.logs.filter(l => !l.error);
       if (!logs.length) throw new Error('No readable log: ' + (bblCtx.logs[0] && bblCtx.logs[0].error || ''));
       const pick = $el('log-picker');
-      pick.innerHTML = logs.length > 1 ? 'Log: ' + logs.map(l => `<button data-log="${l.log}">#${l.log + 1} ${esc(l.craft || '')} ${f0(l.durationS)}s</button>`).join(' ') : '';
+      let defLog = logs[0]; for (const l of logs) if ((l.durationS || 0) > (defLog.durationS || 0)) defLog = l;
+      pick.innerHTML = logs.length > 1 ? 'Log: ' + logs.map(l => `<button data-log="${l.log}"${l === defLog ? ' class="sel"' : ''}>#${l.log + 1} ${esc(l.craft || '')} ${f0(l.durationS)}s</button>`).join(' ') : '';
       pick.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
-        try { lastData = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, +b.dataset.log); render(analyzeNow(lastData), file.name); status.textContent = ''; }
+        try { lastData = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, +b.dataset.log); pick.querySelectorAll('button').forEach(x => x.classList.toggle('sel', x === b)); render(analyzeNow(lastData), file.name); status.textContent = ''; }
         catch (e) { status.textContent = 'Could not analyze: ' + e.message; }
       }));
-      data = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, logs[0].log);
+      data = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, defLog.log);
     }
     lastData = data; lastName = file.name;
     render(analyzeNow(data), file.name);
