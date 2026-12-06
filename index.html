@@ -67,7 +67,7 @@
 
 <footer>
   <p>読み方： <span class="badge b-fact">確実</span> 実測した事実 ／ <span class="badge b-maybe">可能性</span> ログからの解釈（要テストフライトで確認）。推奨は一度に1つだけ変更し、変更前後のログで比べるのが前提です。このツールは「自分のログで何が起きているか分かるまで」の入口版で、フライトの狙いや体感までは判断しません。</p>
-  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.5</p>
+  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.5.1</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7379,7 +7379,7 @@ function analyze(data, opts) {
   const tailRatio = (opts && +opts.tailRatio > 1) ? +opts.tailRatio : null;
   const motorRatio = (opts && +opts.motorRatio > 1) ? +opts.motorRatio : null;
   if (motorRatio && rotorHz > 0) {
-    motorInfo = { ratio: motorRatio, predHz: rotorHz * motorRatio, verified: false, peakF: 0 };
+    motorInfo = { ratio: motorRatio, predHz: rotorHz * motorRatio, verified: false, peakF: 0, stage: 'noPeak' };
     const npk = fs >= 900 ? 4096 : 2048;
     const specOf = (w) => { const fr = [], pr = []; for (let k = 0; k < w.freqs.length; k++) if (w.freqs[k] >= 5 && w.freqs[k] <= 500) { fr.push(w.freqs[k]); pr.push(10 * Math.log10(w.psd[k] + 1e-12)); } return { fr, pr }; };
     const detect = (fr, pr) => { const out = []; for (let i = 2; i < fr.length - 2; i++) { if (fr[i] < 15) continue; if (pr[i] >= pr[i - 1] && pr[i] >= pr[i + 1]) { const base = Math.max(Math.min(...pr.slice(Math.max(0, i - 12), i)), Math.min(...pr.slice(i + 1, i + 13))); if (pr[i] - base > 3) out.push({ f: fr[i], rawDb: pr[i] }); } } return out; };
@@ -7391,9 +7391,13 @@ function analyze(data, opts) {
       const sp = specOf(w); cand = cand.concat(detect(sp.fr, sp.pr));
       if (axx === 2) { yawSpecR = sp; const wa2 = welch(get('gyroADC[2]').slice(ms, me), fs, npk); if (wa2) yawSpecA = specOf(wa2); }
     }
-    let best = null;
-    for (const pk of cand) if (Math.abs(pk.f / motorInfo.predHz - 1) < 0.04 && (!best || pk.rawDb > best.rawDb)) best = pk;
-    if (best && Math.abs(best.f / motorInfo.predHz - 1) <= 0.015 && yawSpecR && yawSpecA) {
+    // v0.5.1: search INSIDE the +/-1.5% gate only, and judge each candidate
+    // peak by the notch carve itself. The old code picked the strongest peak
+    // within +/-4% first and gated afterwards, so in a smeared band a
+    // stronger neighbour hijacked the pick and a correct ratio failed.
+    const inGate = cand.filter(pk => Math.abs(pk.f / motorInfo.predHz - 1) <= 0.015);
+    if (inGate.length) { motorInfo.stage = 'noCarve'; motorInfo.peakF = inGate.reduce((a, b) => b.rawDb > a.rawDb ? b : a).f; }
+    if (inGate.length && yawSpecR && yawSpecA) {
       // notch signature: the FC's own motor notch carves extra attenuation at the true motor
       // frequency that LPF + main/tail RPM theory cannot explain (residual local max on yaw).
       const F2 = Float64Array.from(yawSpecR.fr);
@@ -7404,9 +7408,17 @@ function analyze(data, opts) {
       const minHz2 = st.rpmMinHz > 0 ? st.rpmMinHz : 20, fadeHz2 = 1.25 * minHz2;
       for (let b = 0; b < srcs2.length; b++) { const s = srcs2[b], q = (qs2[b] || 0) / 10;
         if (s >= 11 && s <= 14 && q > 0) { const fc = rotorHz * (s - 10); const fd = Math.min(1, Math.max(0, (fc - minHz2) / (fadeHz2 - minHz2 || 1))); const nd = notchDb(F2, fc, q, fd); for (let i = 0; i < F2.length; i++) rpm2[i] += nd[i]; } }
+      // v0.5.1: include the tail notch in the carve theory, exactly as the
+      // estimator does. Without it, the tail notch's skirt tilts the residual
+      // around the motor frequency and the carve can fail the local-max test
+      // even for a correct ratio.
+      const tailFqV = tailRatio ? rotorHz * tailRatio : (estimates.tail ? estimates.tail.peakF : 0);
+      if (tailFqV > 0) { let qT = 0; for (let b = 0; b < srcs2.length; b++) if (srcs2[b] === 21) qT = (qs2[b] || 0) / 10;
+        if (qT > 0) { const addNV = (fc) => { const fd = Math.min(1, Math.max(0, (fc - minHz2) / (fadeHz2 - minHz2 || 1))); const nd = notchDb(F2, fc, qT, fd); for (let i = 0; i < F2.length; i++) rpm2[i] += nd[i]; }; addNV(tailFqV); addNV(2 * tailFqV); } }
       const residAt = (f0) => { let bi = 0; for (let i = 0; i < F2.length; i++) if (Math.abs(F2[i] - f0) < Math.abs(F2[bi] - f0)) bi = i; const emp = Math.min(60, Math.max(0, -empDb2[bi])); return Math.max(0, emp + (l1[bi] + l2[bi]) + rpm2[bi]); };
-      const rc = residAt(best.f);
-      if (rc >= 1.0 && rc >= residAt(best.f * 0.97) && rc >= residAt(best.f * 1.03)) { motorInfo.verified = true; motorInfo.peakF = best.f; }
+      let bestC = null;
+      for (const pk of inGate) { const rc = residAt(pk.f); if (rc >= 1.0 && rc >= residAt(pk.f * 0.97) && rc >= residAt(pk.f * 1.03) && (!bestC || rc > bestC.rc)) bestC = { f: pk.f, rc }; }
+      if (bestC) { motorInfo.verified = true; motorInfo.peakF = bestC.f; motorInfo.stage = 'ok'; }
     }
   }
 
@@ -7436,11 +7448,11 @@ function analyze(data, opts) {
     }
     peaks.sort((a, b) => b.rawDb - a.rawDb);
     if (ax === 0) {
-      tailInfo = { ratio: tailRatio, predHz: tailRatio ? rotorHz * tailRatio : 0, verified: false, peakF: 0 };
+      tailInfo = { ratio: tailRatio, predHz: tailRatio ? rotorHz * tailRatio : 0, verified: false, peakF: 0, stage: 'noPeak' };
       if (tailRatio && rotorHz > 0) {
         let best = null;
-        for (const pk of peaks) { if (Math.abs(pk.f / tailInfo.predHz - 1) < 0.04 && (!best || pk.rawDb > best.rawDb)) best = pk; }
-        if (best && Math.abs(best.f / tailInfo.predHz - 1) <= 0.015) { tailInfo.verified = true; tailInfo.peakF = best.f; }
+        for (const pk of peaks) { if (Math.abs(pk.f / tailInfo.predHz - 1) <= 0.015 && (!best || pk.rawDb > best.rawDb)) best = pk; }
+        if (best) { tailInfo.verified = true; tailInfo.peakF = best.f; tailInfo.stage = 'ok'; }
       }
     }
     // motorInfo is precomputed before the axis loop (peak + notch-signature verification)}
@@ -7506,6 +7518,11 @@ function analyze(data, opts) {
     findings.push({ warn: true, title: 'このフライトは判定に適しません（要確認）', body: parts.join('。') + '。物差しになる回転数が安定していないため、このフライトではフィルターの良し悪しの判定は出しません。グラフは参考表示です。', action: '回転数が安定した通常フライト（バンクで落ち着いて飛んだ区間が10秒以上あるログ）で見直す。' });
   }
   const roll = axes[0];
+  // v0.5.1 three-state verification: verified / unconfirmed (no evidence in
+  // this flight — NOT a wrong ratio) / contradicted (the flight's own
+  // estimate disagrees with the input by >2% — only then 要確認).
+  const tailContra = !!(tailRatio && estimates.tail && Math.abs(estimates.tail.ratio / tailRatio - 1) > 0.02);
+  const motorContra = !!(motorRatio && estimates.motor && Math.abs(estimates.motor.ratio / motorRatio - 1) > 0.02);
   if (!gate.bad && roll && rotorHz > 0) {
     // 1x alignment: strongest RAW peak within 0.8-1.2x of expected 1x (roll or pitch)
     let align = null;
@@ -7522,11 +7539,13 @@ function analyze(data, opts) {
     }
     if (tailRatio && tailInfo) {
       if (tailInfo.verified) findings.push({ title: 'テールギア比は実測と一致しています', body: `入力比 ${tailRatio} から予測されるテール 1× は ${tailInfo.predHz.toFixed(1)} Hz、実測の強いピークは ${tailInfo.peakF.toFixed(1)} Hz（比率 ${((tailInfo.peakF / tailInfo.predHz)).toFixed(3)}）。テール側 RPM ノッチを理論に含め、ヨーのグラフも表示しています。`, action: 'この比のまま使う。' });
-      else findings.push({ warn: true, title: '入力したテールギア比と実測が合いません（要確認）', body: `入力比 ${tailRatio} から予測されるテール 1× は ${tailInfo.predHz.toFixed(1)} Hz ですが、その近く（±1.5%）に強いピークがありません。間違った比でテールノッチの理論を描くと誤解を招くため、テール理論とヨーのグラフは出していません。`, action: 'プーリーの歯数から実際のギア比を確認し直して、もう一度入力する。複数フライト入りのログでは、上のボタンで対象フライトが合っているかも確認する（検証は選択中のフライトに対して行われます）。' });
+      else if (tailContra) findings.push({ warn: true, title: '入力したテールギア比が実測候補と合いません（要確認）', body: `入力比 ${tailRatio}（予測 ${tailInfo.predHz.toFixed(1)} Hz）の近くに強いピークがなく、このフライトの実測からは ≈${estimates.tail.ratio.toFixed(2)}（ピーク ${estimates.tail.peakF.toFixed(1)} Hz）が候補に出ています。入力と実測候補が食い違うため、テール理論とヨーのグラフは出していません。`, action: 'プーリーの歯数から求めた実際のギア比と、推定候補のどちらが正しいか確認する。' });
+      else findings.push({ title: 'このフライトではテールギア比を確認できませんでした', body: `入力比 ${tailRatio} から予測されるテール 1× は ${tailInfo.predHz.toFixed(1)} Hz ですが、このフライトの区間ではその近くに強いピークが確認できませんでした。比が正しくても、テールの線が弱いフライトでは起こります（比の誤りを意味しません）。テール分は残差の内数のままです。`, action: '比を変える必要はありません。切り分けたい場合は、負荷の変化が大きいフライトで再度確認する。' });
     }
     if (motorRatio && motorInfo) {
       if (motorInfo.verified) findings.push({ title: 'モーター比は実測と一致しています', body: `入力比 ${motorRatio} から予測されるモーター回転は ${motorInfo.predHz.toFixed(1)} Hz、実測のピークは ${motorInfo.peakF.toFixed(1)} Hz（比率 ${(motorInfo.peakF / motorInfo.predHz).toFixed(3)}）。モーター側 RPM ノッチを理論に含めています。`, action: 'この比のまま使う。' });
-      else findings.push({ warn: true, title: '入力したモーター比と実測が合いません（要確認）', body: `入力比 ${motorRatio} から予測されるモーター回転は ${motorInfo.predHz.toFixed(1)} Hz ですが、その近く（±1.5%）に立つピークがありません。間違った比でモーターノッチの理論を描くと誤解を招くため、モーター理論は入れていません。`, action: 'メインギアとピニオンの歯数から比を確認し直して、もう一度入力する。複数フライト入りのログでは、上のボタンで対象フライトが合っているかも確認する（検証は選択中のフライトに対して行われます）。' });
+      else if (motorContra) findings.push({ warn: true, title: '入力したモーター比が実測候補と合いません（要確認）', body: `入力比 ${motorRatio}（予測 ${motorInfo.predHz.toFixed(1)} Hz）は照合できず、このフライトの実測からは ≈${estimates.motor.ratio.toFixed(2)}（ピーク ${estimates.motor.peakF.toFixed(1)} Hz）が候補に出ています。入力と実測候補が食い違うため、モーター理論は入れていません。`, action: 'メインギアとピニオンの歯数から求めた実際の比と、推定候補のどちらが正しいか確認する。' });
+      else findings.push({ title: 'このフライトではモーター比を確認できませんでした', body: `入力比 ${motorRatio}（予測 ${motorInfo.predHz.toFixed(1)} Hz）について、${motorInfo.stage === 'noCarve' ? `ピークは ${motorInfo.peakF.toFixed(1)} Hz にありますが、ノッチの彫り（ヨーの残差の山）が基準に届かず、モーター側ノッチの存在を確認できませんでした` : 'その近く（±1.5%）に立つピークが確認できませんでした'}。比が正しくても、モーターの線が弱いフライトでは起こります（比の誤りを意味しません）。モーター分は残差の内数のままです。`, action: '比を変える必要はありません。切り分けたい場合は、負荷の変化が大きいフライトで再度確認する。' });
     }
     // strongest peak overall (roll)
     const top = roll.peaks[0];
@@ -7585,8 +7604,8 @@ function analyze(data, opts) {
     if (!tailRatio && !motorRatio) {
       checklist.push({ st: 'info', title: 'テール／モーターの切り分け', text: 'ギア比が未入力のため、テールとモーターのノッチ分はオレンジ（残差）の内数です。比を入れると、その分が緑（理論）に分かれて残差の読みが正確になります。' });
     } else {
-      if (tailRatio) checklist.push(tailInfo.verified ? { st: 'ok', title: 'テールノッチの切り分け', text: '照合済み。テール分は緑（理論）に入っています。' } : { st: 'warn', title: 'テールノッチの切り分け', text: '入力比が実測と合わなかったため、テール分は残差の内数のままです。' });
-      if (motorRatio) checklist.push(motorInfo.verified ? { st: 'ok', title: 'モーターノッチの切り分け', text: '照合済み（ピーク＋ノッチの刻み）。モーター分は緑（理論）に入っています。' } : { st: 'warn', title: 'モーターノッチの切り分け', text: '入力比が実測と合わなかったため、モーター分は残差の内数のままです。' });
+      if (tailRatio) checklist.push(tailInfo.verified ? { st: 'ok', title: 'テールノッチの切り分け', text: '照合済み。テール分は緑（理論）に入っています。' } : tailContra ? { st: 'warn', title: 'テールノッチの切り分け', text: '入力比がこのフライトの実測候補と食い違うため、テール分は残差の内数のままです。' } : { st: 'info', title: 'テールノッチの切り分け', text: 'このフライトでは確認できなかったため、テール分は残差の内数のままです（比の誤りを意味しません）。' });
+      if (motorRatio) checklist.push(motorInfo.verified ? { st: 'ok', title: 'モーターノッチの切り分け', text: '照合済み（ピーク＋ノッチの刻み）。モーター分は緑（理論）に入っています。' } : motorContra ? { st: 'warn', title: 'モーターノッチの切り分け', text: '入力比がこのフライトの実測候補と食い違うため、モーター分は残差の内数のままです。' } : { st: 'info', title: 'モーターノッチの切り分け', text: 'このフライトでは確認できなかったため、モーター分は残差の内数のままです（比の誤りを意味しません）。' });
       if (!tailRatio || !motorRatio) checklist.push({ st: 'info', title: '未入力側のノッチ分', text: '入力していない側のノッチ分はオレンジ（残差）の内数のままです。' });
     }
     if (st.notchHz.some(v => v > 0)) {

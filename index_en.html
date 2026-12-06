@@ -67,7 +67,7 @@
 
 <footer>
   <p>How to read the findings: every number comes from this log's own measurements. Change one thing at a time and compare before/after with a new log.</p>
-  <p>Decoding uses the Rotorflight Blackbox Explorer parser itself (rotorflight-blackbox release/2.3.0, GPL). Filter View v0.5 (EN)</p>
+  <p>Decoding uses the Rotorflight Blackbox Explorer parser itself (rotorflight-blackbox release/2.3.0, GPL). Filter View v0.5.1 (EN)</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7379,7 +7379,7 @@ function analyze(data, opts) {
   const tailRatio = (opts && +opts.tailRatio > 1) ? +opts.tailRatio : null;
   const motorRatio = (opts && +opts.motorRatio > 1) ? +opts.motorRatio : null;
   if (motorRatio && rotorHz > 0) {
-    motorInfo = { ratio: motorRatio, predHz: rotorHz * motorRatio, verified: false, peakF: 0 };
+    motorInfo = { ratio: motorRatio, predHz: rotorHz * motorRatio, verified: false, peakF: 0, stage: 'noPeak' };
     const npk = fs >= 900 ? 4096 : 2048;
     const specOf = (w) => { const fr = [], pr = []; for (let k = 0; k < w.freqs.length; k++) if (w.freqs[k] >= 5 && w.freqs[k] <= 500) { fr.push(w.freqs[k]); pr.push(10 * Math.log10(w.psd[k] + 1e-12)); } return { fr, pr }; };
     const detect = (fr, pr) => { const out = []; for (let i = 2; i < fr.length - 2; i++) { if (fr[i] < 15) continue; if (pr[i] >= pr[i - 1] && pr[i] >= pr[i + 1]) { const base = Math.max(Math.min(...pr.slice(Math.max(0, i - 12), i)), Math.min(...pr.slice(i + 1, i + 13))); if (pr[i] - base > 3) out.push({ f: fr[i], rawDb: pr[i] }); } } return out; };
@@ -7391,9 +7391,13 @@ function analyze(data, opts) {
       const sp = specOf(w); cand = cand.concat(detect(sp.fr, sp.pr));
       if (axx === 2) { yawSpecR = sp; const wa2 = welch(get('gyroADC[2]').slice(ms, me), fs, npk); if (wa2) yawSpecA = specOf(wa2); }
     }
-    let best = null;
-    for (const pk of cand) if (Math.abs(pk.f / motorInfo.predHz - 1) < 0.04 && (!best || pk.rawDb > best.rawDb)) best = pk;
-    if (best && Math.abs(best.f / motorInfo.predHz - 1) <= 0.015 && yawSpecR && yawSpecA) {
+    // v0.5.1: search INSIDE the +/-1.5% gate only, and judge each candidate
+    // peak by the notch carve itself. The old code picked the strongest peak
+    // within +/-4% first and gated afterwards, so in a smeared band a
+    // stronger neighbour hijacked the pick and a correct ratio failed.
+    const inGate = cand.filter(pk => Math.abs(pk.f / motorInfo.predHz - 1) <= 0.015);
+    if (inGate.length) { motorInfo.stage = 'noCarve'; motorInfo.peakF = inGate.reduce((a, b) => b.rawDb > a.rawDb ? b : a).f; }
+    if (inGate.length && yawSpecR && yawSpecA) {
       // notch signature: the FC's own motor notch carves extra attenuation at the true motor
       // frequency that LPF + main/tail RPM theory cannot explain (residual local max on yaw).
       const F2 = Float64Array.from(yawSpecR.fr);
@@ -7404,9 +7408,17 @@ function analyze(data, opts) {
       const minHz2 = st.rpmMinHz > 0 ? st.rpmMinHz : 20, fadeHz2 = 1.25 * minHz2;
       for (let b = 0; b < srcs2.length; b++) { const s = srcs2[b], q = (qs2[b] || 0) / 10;
         if (s >= 11 && s <= 14 && q > 0) { const fc = rotorHz * (s - 10); const fd = Math.min(1, Math.max(0, (fc - minHz2) / (fadeHz2 - minHz2 || 1))); const nd = notchDb(F2, fc, q, fd); for (let i = 0; i < F2.length; i++) rpm2[i] += nd[i]; } }
+      // v0.5.1: include the tail notch in the carve theory, exactly as the
+      // estimator does. Without it, the tail notch's skirt tilts the residual
+      // around the motor frequency and the carve can fail the local-max test
+      // even for a correct ratio.
+      const tailFqV = tailRatio ? rotorHz * tailRatio : (estimates.tail ? estimates.tail.peakF : 0);
+      if (tailFqV > 0) { let qT = 0; for (let b = 0; b < srcs2.length; b++) if (srcs2[b] === 21) qT = (qs2[b] || 0) / 10;
+        if (qT > 0) { const addNV = (fc) => { const fd = Math.min(1, Math.max(0, (fc - minHz2) / (fadeHz2 - minHz2 || 1))); const nd = notchDb(F2, fc, qT, fd); for (let i = 0; i < F2.length; i++) rpm2[i] += nd[i]; }; addNV(tailFqV); addNV(2 * tailFqV); } }
       const residAt = (f0) => { let bi = 0; for (let i = 0; i < F2.length; i++) if (Math.abs(F2[i] - f0) < Math.abs(F2[bi] - f0)) bi = i; const emp = Math.min(60, Math.max(0, -empDb2[bi])); return Math.max(0, emp + (l1[bi] + l2[bi]) + rpm2[bi]); };
-      const rc = residAt(best.f);
-      if (rc >= 1.0 && rc >= residAt(best.f * 0.97) && rc >= residAt(best.f * 1.03)) { motorInfo.verified = true; motorInfo.peakF = best.f; }
+      let bestC = null;
+      for (const pk of inGate) { const rc = residAt(pk.f); if (rc >= 1.0 && rc >= residAt(pk.f * 0.97) && rc >= residAt(pk.f * 1.03) && (!bestC || rc > bestC.rc)) bestC = { f: pk.f, rc }; }
+      if (bestC) { motorInfo.verified = true; motorInfo.peakF = bestC.f; motorInfo.stage = 'ok'; }
     }
   }
 
@@ -7436,11 +7448,11 @@ function analyze(data, opts) {
     }
     peaks.sort((a, b) => b.rawDb - a.rawDb);
     if (ax === 0) {
-      tailInfo = { ratio: tailRatio, predHz: tailRatio ? rotorHz * tailRatio : 0, verified: false, peakF: 0 };
+      tailInfo = { ratio: tailRatio, predHz: tailRatio ? rotorHz * tailRatio : 0, verified: false, peakF: 0, stage: 'noPeak' };
       if (tailRatio && rotorHz > 0) {
         let best = null;
-        for (const pk of peaks) { if (Math.abs(pk.f / tailInfo.predHz - 1) < 0.04 && (!best || pk.rawDb > best.rawDb)) best = pk; }
-        if (best && Math.abs(best.f / tailInfo.predHz - 1) <= 0.015) { tailInfo.verified = true; tailInfo.peakF = best.f; }
+        for (const pk of peaks) { if (Math.abs(pk.f / tailInfo.predHz - 1) <= 0.015 && (!best || pk.rawDb > best.rawDb)) best = pk; }
+        if (best) { tailInfo.verified = true; tailInfo.peakF = best.f; tailInfo.stage = 'ok'; }
       }
     }
     // motorInfo is precomputed before the axis loop (peak + notch-signature verification)}
@@ -7506,6 +7518,9 @@ function analyze(data, opts) {
     findings.push({ warn: true, title: 'This flight is not suitable for verdicts (check this)', body: 'In this flight ' + parts.join('; ') + '. With the headspeed ruler unstable, no filter verdicts are given for this flight; the charts are reference only.', action: 'Use a normal flight log with at least 10 s of settled flight at the bank headspeed.' });
   }
   const roll = axes[0];
+  // v0.5.1 three-state verification: verified / unconfirmed / contradicted.
+  const tailContra = !!(tailRatio && estimates.tail && Math.abs(estimates.tail.ratio / tailRatio - 1) > 0.02);
+  const motorContra = !!(motorRatio && estimates.motor && Math.abs(estimates.motor.ratio / motorRatio - 1) > 0.02);
   if (!gate.bad && roll && rotorHz > 0) {
     // 1x alignment: strongest RAW peak within 0.8-1.2x of expected 1x (roll or pitch)
     let align = null;
@@ -7522,11 +7537,13 @@ function analyze(data, opts) {
     }
     if (tailRatio && tailInfo) {
       if (tailInfo.verified) findings.push({ title: 'Tail gear ratio matches the measurement', body: `Tail 1x predicted from the entered ratio ${tailRatio} is ${tailInfo.predHz.toFixed(1)} Hz; the strong measured peak is at ${tailInfo.peakF.toFixed(1)} Hz (ratio ${(tailInfo.peakF / tailInfo.predHz).toFixed(3)}). The tail RPM notches are included in the theory, and the yaw charts are shown.`, action: 'Keep using this ratio.' });
-      else findings.push({ warn: true, title: 'Entered tail gear ratio does not match the measurement (check this)', body: `Tail 1x predicted from the entered ratio ${tailRatio} is ${tailInfo.predHz.toFixed(1)} Hz, but there is no strong peak within +/-1.5% of it. Drawing tail-notch theory from a wrong ratio would mislead, so the tail theory and yaw charts are not shown.`, action: 'Re-check the actual gear ratio from the pulley tooth counts and enter it again. On multi-flight logs, also check the flight buttons above - the verification runs against the currently selected flight.' });
+      else if (tailContra) findings.push({ warn: true, title: 'Entered tail gear ratio disagrees with the measured candidate (check this)', body: `No strong peak sits near the entered ratio ${tailRatio} (predicted ${tailInfo.predHz.toFixed(1)} Hz), while this flight's own measurement suggests a candidate of about ${estimates.tail.ratio.toFixed(2)} (peak at ${estimates.tail.peakF.toFixed(1)} Hz). Because the input and the measured candidate disagree, the tail theory and yaw charts are not shown.`, action: 'Check whether the ratio from the pulley tooth counts or the estimated candidate is the right one.' });
+      else findings.push({ title: 'Tail gear ratio could not be confirmed on this flight', body: `Tail 1x predicted from the entered ratio ${tailRatio} is ${tailInfo.predHz.toFixed(1)} Hz, but no strong peak could be confirmed near it in this flight's segment. This also happens with a correct ratio when the tail line is weak (it does not mean the ratio is wrong). The tail share stays inside the residual.`, action: 'No need to change the ratio. To separate the tail share, check again on a flight with larger load variation.' });
     }
     if (motorRatio && motorInfo) {
       if (motorInfo.verified) findings.push({ title: 'Motor ratio matches the measurement', body: `Motor rotation predicted from the entered ratio ${motorRatio} is ${motorInfo.predHz.toFixed(1)} Hz; the measured peak is ${motorInfo.peakF.toFixed(1)} Hz (ratio ${(motorInfo.peakF / motorInfo.predHz).toFixed(3)}). The motor-side RPM notch is included in the theory.`, action: 'Keep this ratio.' });
-      else findings.push({ warn: true, title: 'Entered motor ratio does not match the measurement (check this)', body: `Motor rotation predicted from the entered ratio ${motorRatio} is ${motorInfo.predHz.toFixed(1)} Hz, but there is no standing peak within +/-1.5% of it. Drawing motor-notch theory from a wrong ratio would mislead, so the motor theory is not included.`, action: 'Re-check the ratio from the main gear and pinion tooth counts and enter it again. On multi-flight logs, also check the flight buttons above - the verification runs against the currently selected flight.' });
+      else if (motorContra) findings.push({ warn: true, title: 'Entered motor ratio disagrees with the measured candidate (check this)', body: `The entered ratio ${motorRatio} (predicted ${motorInfo.predHz.toFixed(1)} Hz) could not be verified, while this flight's own measurement suggests a candidate of about ${estimates.motor.ratio.toFixed(2)} (peak at ${estimates.motor.peakF.toFixed(1)} Hz). Because the input and the measured candidate disagree, the motor theory is not included.`, action: 'Check whether the ratio from the main gear and pinion tooth counts or the estimated candidate is the right one.' });
+      else findings.push({ title: 'Motor ratio could not be confirmed on this flight', body: `For the entered ratio ${motorRatio} (predicted ${motorInfo.predHz.toFixed(1)} Hz), ${motorInfo.stage === 'noCarve' ? `a peak is present at ${motorInfo.peakF.toFixed(1)} Hz, but the notch carve (the bump in the yaw residual) did not reach the threshold, so the motor notch could not be confirmed` : 'no standing peak could be confirmed within +/-1.5%'}. This also happens with a correct ratio when the motor line is weak (it does not mean the ratio is wrong). The motor share stays inside the residual.`, action: 'No need to change the ratio. To separate the motor share, check again on a flight with larger load variation.' });
     }
     // strongest peak overall (roll)
     const top = roll.peaks[0];
@@ -7585,8 +7602,8 @@ function analyze(data, opts) {
     if (!tailRatio && !motorRatio) {
       checklist.push({ st: 'info', title: 'Tail / motor separation', text: 'No gear ratios entered, so the tail and motor notch shares sit inside the orange residual. Enter the ratios and the verified share moves to the green theory, making the residual read correctly.' });
     } else {
-      if (tailRatio) checklist.push(tailInfo.verified ? { st: 'ok', title: 'Tail notch separation', text: 'Verified. The tail share is in the green theory.' } : { st: 'warn', title: 'Tail notch separation', text: 'The entered ratio did not match the measurement, so the tail share stays inside the residual.' });
-      if (motorRatio) checklist.push(motorInfo.verified ? { st: 'ok', title: 'Motor notch separation', text: 'Verified (peak + notch signature). The motor share is in the green theory.' } : { st: 'warn', title: 'Motor notch separation', text: 'The entered ratio did not match the measurement, so the motor share stays inside the residual.' });
+      if (tailRatio) checklist.push(tailInfo.verified ? { st: 'ok', title: 'Tail notch separation', text: 'Verified. The tail share is in the green (theory) layer.' } : tailContra ? { st: 'warn', title: 'Tail notch separation', text: 'The entered ratio disagrees with this flight\'s measured candidate, so the tail share stays inside the residual.' } : { st: 'info', title: 'Tail notch separation', text: 'Could not be confirmed on this flight, so the tail share stays inside the residual (this does not mean the ratio is wrong).' });
+      if (motorRatio) checklist.push(motorInfo.verified ? { st: 'ok', title: 'Motor notch separation', text: 'Verified (peak + notch carve). The motor share is in the green (theory) layer.' } : motorContra ? { st: 'warn', title: 'Motor notch separation', text: 'The entered ratio disagrees with this flight\'s measured candidate, so the motor share stays inside the residual.' } : { st: 'info', title: 'Motor notch separation', text: 'Could not be confirmed on this flight, so the motor share stays inside the residual (this does not mean the ratio is wrong).' });
       if (!tailRatio || !motorRatio) checklist.push({ st: 'info', title: 'The side you did not enter', text: 'The notch share of the side without a ratio stays inside the orange residual.' });
     }
     if (st.notchHz.some(v => v > 0)) {
