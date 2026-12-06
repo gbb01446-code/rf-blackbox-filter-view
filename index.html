@@ -57,6 +57,7 @@
 <label style="margin-left:14px">モーター比（任意） <input id="motor-ratio" type="text" placeholder="例: 5.714 または 120/21" style="width:160px"></label>
 <p class="muted">テール比はヨーのグラフとテール側 RPM ノッチの理論に、モーター比（メインギア歯数÷ピニオン歯数、「120/21」のような歯数入力も可）はモーター側 RPM ノッチの理論に使います。空欄なら従来通りです。入力した比は実測ピークと照合し、一致したときだけ反映します（プーリーやピニオンを変えた機体では実物の比を入れてください）。入力後にログを落とすか、読み込み済みなら比を変えるだけで再解析します。<br>比を入力しない場合、テール／モーターのノッチによる減衰は特定できないため、オレンジ（残差）の内数として表示されます。比を入れて実測と一致すると、その分が緑（理論）に移ります。</p>
 </div>
+<div id="est-card" class="card"></div>
 <p id="status"></p>
 
 <div id="report-wrap" style="display:none">
@@ -66,7 +67,7 @@
 
 <footer>
   <p>読み方： <span class="badge b-fact">確実</span> 実測した事実 ／ <span class="badge b-maybe">可能性</span> ログからの解釈（要テストフライトで確認）。推奨は一度に1つだけ変更し、変更前後のログで比べるのが前提です。このツールは「自分のログで何が起きているか分かるまで」の入口版で、フライトの狙いや体感までは判断しません。</p>
-  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.4</p>
+  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.5</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7216,6 +7217,34 @@ function notchQ(center, cutoff) { // firmware notchFilterGetQ()
   return 0;
 }
 
+// Airborne seconds from AIRBORNE_STATE events (type 52: state 1 = TAKEOFF,
+// 0 = LANDING). Mirrors RF Blackbox First Check v0.9.2: the data shapes
+// { label } / { state } / { airborneState } are all read. Returns null when
+// the log carries no usable airborne events; an open TAKEOFF counts to the
+// end of the log.
+function airborneFromEvents(events, t0us, durationS) {
+  if (!events || !events.length || t0us == null) return null;
+  const evs = events.filter(e => e && e.time != null && (e.type === 52 || e.name === 'AIRBORNE_STATE'))
+    .slice().sort((x, y) => x.time - y.time);
+  let total = 0, since = null, found = false;
+  for (const e of evs) {
+    const d = e.data || {};
+    let st = null;
+    if (d.label === 'TAKEOFF') st = 1;
+    else if (d.label === 'LANDING') st = 0;
+    else if (typeof d.state === 'number') st = d.state;
+    else if (typeof d.airborneState === 'number') st = d.airborneState;
+    if (st === null) continue;
+    found = true;
+    const ts = (e.time - t0us) / 1e6;
+    if (st > 0) { if (since === null) since = ts; }
+    else if (since !== null) { total += Math.max(0, ts - since); since = null; }
+  }
+  if (!found) return null;
+  if (since !== null) total += Math.max(0, durationS - since);
+  return total;
+}
+
 // ---------- main analysis ----------
 function analyze(data, opts) {
   const C = data.cols, H = data.header || {};
@@ -7282,7 +7311,11 @@ function analyze(data, opts) {
     else if (stableSpanS < 10) gateReasons.push('shortSpan');
     if (stdPct > 5) gateReasons.push('unstable');
   }
-  const gate = { bad: gateReasons.length > 0, reasons: gateReasons, stableSpanS, stdPct, devPct };
+  const airEv = airborneFromEvents(data.events, t0, tSec(n - 1));
+  const airborneS = airEv !== null ? airEv : stableSpanS;
+  const flightValid = airborneS >= 20;
+  if (!flightValid) gateReasons.push('shortFlight');
+  const gate = { bad: gateReasons.length > 0, reasons: gateReasons, stableSpanS, stdPct, devPct, airborneS, airborneSource: airEv !== null ? 'events' : 'estimate', flightValid };
 
   // settings
   const st = {
@@ -7295,6 +7328,53 @@ function analyze(data, opts) {
   };
   let tailInfo = null;
   let motorInfo = null;
+  // ---------- gear-ratio estimation: candidates for the pilot to approve ----------
+  const estimates = { tail: null, motor: null };
+  if (rotorHz > 0) {
+    const npkE = fs >= 900 ? 4096 : 2048;
+    const specOfE = (w) => { const fr = [], pr = []; for (let k = 0; k < w.freqs.length; k++) if (w.freqs[k] >= 5 && w.freqs[k] <= 500) { fr.push(w.freqs[k]); pr.push(10 * Math.log10(w.psd[k] + 1e-12)); } return { fr, pr }; };
+    const detectE = (fr, pr) => { const out = []; for (let i = 2; i < fr.length - 2; i++) { if (fr[i] < 15) continue; if (pr[i] >= pr[i - 1] && pr[i] >= pr[i + 1]) { const base = Math.max(Math.min(...pr.slice(Math.max(0, i - 12), i)), Math.min(...pr.slice(i + 1, i + 13))); if (pr[i] - base > 3) out.push({ f: fr[i], rawDb: pr[i] }); } } return out; };
+    const rawPeaks = [];
+    let yawSp = null, yawSpA = null;
+    for (let axx = 0; axx < 3; axx++) {
+      const w = welch(get('gyroRAW[' + axx + ']').slice(ms, me), fs, npkE);
+      if (!w) continue;
+      const sp = specOfE(w); rawPeaks.push(...detectE(sp.fr, sp.pr));
+      if (axx === 2) { yawSp = sp; const wa2 = welch(get('gyroADC[2]').slice(ms, me), fs, npkE); if (wa2) yawSpA = specOfE(wa2); }
+    }
+    rawPeaks.sort((a, b) => a.f - b.f);
+    const clusters = [];
+    for (const pk of rawPeaks) { const last = clusters[clusters.length - 1]; if (last && pk.f - last.f <= 1.5) { if (pk.rawDb > last.rawDb) { last.f = pk.f; last.rawDb = pk.rawDb; } } else clusters.push({ f: pk.f, rawDb: pk.rawDb }); }
+    const isMainE = (f) => [1, 2, 3, 4, 5, 6].some(h => Math.abs(f / (h * rotorHz) - 1) < 0.03);
+    let tailEst = null;
+    for (const c of clusters) { const r = c.f / rotorHz; if (r < 3.0 || r > 6.5 || isMainE(c.f)) continue;
+      if (clusters.some(d => Math.abs(d.f / (2 * c.f) - 1) <= 0.015) && (!tailEst || c.rawDb > tailEst.rawDb)) tailEst = c; }
+    if (tailEst) estimates.tail = { ratio: tailEst.f / rotorHz, peakF: tailEst.f };
+    // notch-carve test on yaw: residual after LPF + main RPM theory + the tail
+    // notch at the estimated tail frequency (its swept carve must not be
+    // mistaken for a motor notch — that was the flight-#9 false positive).
+    let yawResidAtE = null;
+    if (yawSp && yawSpA) {
+      const F2 = Float64Array.from(yawSp.fr);
+      const empDb2 = smoothDb(Float64Array.from(yawSpA.pr.map((v, i) => v - yawSp.pr[i])));
+      const l1 = lpfDb(F2, st.lpf1Type, st.lpf1Hz), l2 = lpfDb(F2, st.lpf2Type, st.lpf2Hz);
+      const rpm2 = new Float64Array(F2.length);
+      const srcs2 = arr(H['gyro_rpm_notch_source_yaw']), qs2 = arr(H['gyro_rpm_notch_q_yaw']);
+      const minHz2 = st.rpmMinHz > 0 ? st.rpmMinHz : 20, fadeHz2 = 1.25 * minHz2;
+      const addNotch = (fc, q) => { if (!(fc > 0) || !(q > 0)) return; const fd = Math.min(1, Math.max(0, (fc - minHz2) / (fadeHz2 - minHz2 || 1))); const nd = notchDb(F2, fc, q, fd); for (let i = 0; i < F2.length; i++) rpm2[i] += nd[i]; };
+      for (let b = 0; b < srcs2.length; b++) { const s2v = srcs2[b], q = (qs2[b] || 0) / 10;
+        if (s2v >= 11 && s2v <= 14) addNotch(rotorHz * (s2v - 10), q); }
+      if (tailEst) { let qT = 0; for (let b = 0; b < srcs2.length; b++) if (srcs2[b] === 21) qT = (qs2[b] || 0) / 10; addNotch(tailEst.f, qT); addNotch(2 * tailEst.f, qT); }
+      yawResidAtE = (f0) => { let bi = 0; for (let i = 0; i < F2.length; i++) if (Math.abs(F2[i] - f0) < Math.abs(F2[bi] - f0)) bi = i; const emp = Math.min(60, Math.max(0, -empDb2[bi])); return Math.max(0, emp + (l1[bi] + l2[bi]) + rpm2[bi]); };
+    }
+    if (yawResidAtE) { let bestM = null;
+      for (const c of clusters) { const r = c.f / rotorHz; if (r < 3.5 || r > 9.5 || isMainE(c.f)) continue;
+        if (tailEst && (Math.abs(c.f / tailEst.f - 1) < 0.05 || Math.abs(c.f / (2 * tailEst.f) - 1) < 0.05)) continue;
+        const rc = yawResidAtE(c.f);
+        if (rc >= 1.0 && rc >= yawResidAtE(c.f * 0.97) && rc >= yawResidAtE(c.f * 1.03) && (!bestM || rc > bestM.rc)) bestM = { c, rc }; }
+      if (bestM) estimates.motor = { ratio: bestM.c.f / rotorHz, peakF: bestM.c.f }; }
+  }
+
   const axNames = ['roll', 'pitch', 'yaw'];
   const tailRatio = (opts && +opts.tailRatio > 1) ? +opts.tailRatio : null;
   const motorRatio = (opts && +opts.motorRatio > 1) ? +opts.motorRatio : null;
@@ -7419,6 +7499,7 @@ function analyze(data, opts) {
   const findings = [];
   if (gate.bad) {
     const parts = [];
+    if (gate.reasons.includes('shortFlight')) parts.push(`空中時間が約 ${gate.airborneS.toFixed(0)} 秒しかなく、判定対象の目安（20秒）に届いていません`);
     if (gate.reasons.includes('noStable')) parts.push(`ヘッドスピードがバンク（目標 ${Math.round(govTarget)} RPM）の90%に一度も届いていません。ベンチ調整やメインブレード無しのログの可能性があります`);
     if (gate.reasons.includes('shortSpan')) parts.push(`回転数が安定していた区間が ${gate.stableSpanS.toFixed(0)} 秒しかありません（離陸直後と着陸前後が大半のログです）`);
     if (gate.reasons.includes('unstable')) parts.push(`解析区間のヘッドスピードのばらつきが大きいです（標準偏差 ${gate.stdPct.toFixed(1)}%、バンクとの乖離 ${gate.devPct >= 0 ? '+' : ''}${gate.devPct.toFixed(1)}%）`);
@@ -7525,11 +7606,11 @@ function analyze(data, opts) {
   return {
     meta: { craft: st.craft, firmware: st.firmware, rows: n, fs },
     segment: { govTarget, blockT: [tSec(bs), tSec(be)], midT: [tSec(ms), tSec(me)], headspeed, rotorHz, winS: winRows / fs, gate },
-    settings: st, axes, findings, checklist, tailInfo, motorInfo,
+    settings: st, axes, findings, checklist, estimates, tailInfo, motorInfo,
   };
 }
 
-global.RFFV = { analyze, _test: { welch, biquadMag, pt1Mag, notchQ } };
+global.RFFV = { analyze, airborneFromEvents, _test: { welch, biquadMag, pt1Mag, notchQ } };
 if (typeof module !== 'undefined' && module.exports) module.exports = global.RFFV;
 })(typeof window !== 'undefined' ? window : globalThis);
 
@@ -7545,12 +7626,14 @@ const f0 = (v) => (v === null || v === undefined || v !== v) ? '—' : Math.roun
 const f1 = (v) => (v === null || v === undefined || v !== v) ? '—' : (+v).toFixed(1);
 let bblCtx = null;
 let lastData = null, lastName = '';
+let curLogIdx = -1, adopted = {}, lastResult = null;
 function parseGear(id) { const raw = String(($el(id) || {}).value || '').trim(); if (!raw) return null;
   if (raw.indexOf('/') >= 0) { const pr = raw.split('/'); const a = Number(pr[0]), b = Number(pr[1]); return (isFinite(a) && isFinite(b) && b > 0 && a / b > 1) ? a / b : null; }
   const v = parseFloat(raw); return isFinite(v) && v > 1 ? v : null; }
 function curTail() { return parseGear('tail-ratio'); }
 function curMotor() { return parseGear('motor-ratio'); }
-function analyzeNow(data) { return RFFV.analyze(data, { tailRatio: curTail(), motorRatio: curMotor() }); }
+function effRatios() { const ad = adopted[curLogIdx] || {}; return { tailRatio: curTail() !== null ? curTail() : (ad.tail != null ? ad.tail : null), motorRatio: curMotor() !== null ? curMotor() : (ad.motor != null ? ad.motor : null) }; }
+function analyzeNow(data) { return RFFV.analyze(data, effRatios()); }
 
 function parseCsvText(text) {
   const lines = text.split('\n'); const header = {}; let di = -1;
@@ -7659,15 +7742,42 @@ function render(r, fileName) {
   html += `<h3>前提と読み方</h3>
   <div class="verdict v-na"><p>フィルター設定（ヘッダー申告）: LPF1 ${f0(s.lpf1Hz)} Hz（タイプ ${f0(s.lpf1Type)}）／ LPF2 ${f0(s.lpf2Hz)} Hz（タイプ ${f0(s.lpf2Type)}）／ 静的ノッチ ${esc(JSON.stringify(s.notchHz))} Hz ／ ダイナミックノッチ ${f0(s.dynCount)} 個・Q ${f1(s.dynQ / 10)}・${f0(s.dynMin)}〜${f0(s.dynMax)} Hz ／ RPMプリセット ${f0(s.rpmPreset)}・最小 ${f0(s.rpmMinHz)} Hz</p>
   <p>青とオレンジ（上段）の差が、下段の黒線（実測の総減衰）です。内訳のうち LPF・RPMメイン側・静的ノッチは理論計算、その他（ダイナミックノッチ、テール／モーター側RPMノッチ、モデル誤差）は残差として推定しています。テール／モーター側はギア比がヘッダーに無いため、比を入力して実測ピークと一致した分だけ理論に含めます（未入力・不一致の分は残差側に残ります）。理論寄与は実測総量で上限を切っています（瞬時値のノッチ中心は -60 dB 以下まで落ちますが、区間平均の実測ではそこまで見えません）。フィルター動作レートは 4000 Hz と仮定しています（500 Hz 以下の大きさにはほぼ影響しません）。テールギア比を入力した場合は、その比が実測ピークと一致したときに限り、テール側 RPM ノッチも理論（緑）に含め、ヨーのグラフも表示します。モーター比も同様に、一致したときに限りモーター側 RPM ノッチを理論に含めます。</p></div>`;
+  lastResult = r; renderEstCard(r);
   $el('report').innerHTML = html;
   $el('report-wrap').style.display = '';
   for (const A of r.axes) { drawPSD($el('psd-' + A.name), A, r.segment.rotorHz); drawStack($el('att-' + A.name), A, r.segment.rotorHz); }
+}
+
+
+function renderEstCard(r) {
+  const card = $el('est-card'); if (!card) return;
+  const est = r.estimates || { tail: null, motor: null };
+  const ad = adopted[curLogIdx] || {};
+  const g = r.segment && r.segment.gate;
+  const row = (kind, label, e, manual, basis) => {
+    if (manual !== null && manual !== undefined) {
+      let h = `<p><strong>${label}</strong>： 手入力 ${manual.toFixed(2)} を使用中（フライトを変えても保持されます）`;
+      if (e && Math.abs(manual / e.ratio - 1) > 0.02) h += `<br><span style="color:#b91c1c">このフライトの実測からは ≈${e.ratio.toFixed(2)} と推定されます（${(Math.abs(manual / e.ratio - 1) * 100).toFixed(0)}% のずれ）。入力か FC のギア設定を確認してください。</span>`;
+      return h + '</p>';
+    }
+    if (ad[kind] != null) return `<p><strong>${label}</strong>： 推定候補 ≈${ad[kind].toFixed(2)} を採用中（このフライト限り） <button data-unadopt="${kind}">やめる</button></p>`;
+    if (e) return `<p><strong>${label}</strong>： 推定候補 ≈${e.ratio.toFixed(2)}（${basis}） <button data-adopt="${kind}">この候補を使う</button></p>`;
+    return `<p><strong>${label}</strong>： このフライトからは推定できませんでした（手入力できます）</p>`;
+  };
+  let h = '<p><strong>ギア比の推定候補（このフライトの実測から）</strong></p>';
+  h += row('tail', 'テール比', est.tail, curTail(), est.tail ? `${est.tail.peakF.toFixed(1)} Hz のライン＋2×の裏付け` : '');
+  h += row('motor', 'モーター比', est.motor, curMotor(), est.motor ? `${est.motor.peakF.toFixed(1)} Hz のライン＋ノッチの刻み` : '');
+  if (g && g.bad) h += '<p class="muted">このフライトは判定対象外のため、候補は参考値です。</p>';
+  card.innerHTML = h;
+  card.querySelectorAll('button[data-adopt]').forEach(b => b.addEventListener('click', () => { const k = b.dataset.adopt; if (lastResult && lastResult.estimates && lastResult.estimates[k]) { adopted[curLogIdx] = Object.assign({}, adopted[curLogIdx], { [k]: lastResult.estimates[k].ratio }); reRun(); } }));
+  card.querySelectorAll('button[data-unadopt]').forEach(b => b.addEventListener('click', () => { const k = b.dataset.unadopt; if (adopted[curLogIdx]) { const c = Object.assign({}, adopted[curLogIdx]); delete c[k]; adopted[curLogIdx] = c; } reRun(); }));
 }
 
 async function handle(file) {
   const status = $el('status');
   try {
     status.textContent = '読み込み中…';
+    adopted = {}; curLogIdx = -1;
     const buf = await file.arrayBuffer();
     let data;
     if (/\.csv$/i.test(file.name)) {
@@ -7677,13 +7787,25 @@ async function handle(file) {
       const logs = bblCtx.logs.filter(l => !l.error);
       if (!logs.length) throw new Error('読めるログがありません: ' + (bblCtx.logs[0] && bblCtx.logs[0].error || ''));
       const pick = $el('log-picker');
-      let defLog = logs[0]; for (const l of logs) if ((l.durationS || 0) > (defLog.durationS || 0)) defLog = l;
-      pick.innerHTML = logs.length > 1 ? 'ログ: ' + logs.map(l => `<button data-log="${l.log}"${l === defLog ? ' class="sel"' : ''}>#${l.log + 1} ${esc(l.craft || '')} ${f0(l.durationS)}秒</button>`).join(' ') : '';
+      pick.innerHTML = logs.length > 1 ? 'ログ: ' + logs.map(l => `<button data-log="${l.log}">#${l.log + 1} ${esc(l.craft || '')} ${f0(l.durationS)}秒</button>`).join(' ') : '';
       pick.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
-        try { lastData = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, +b.dataset.log); pick.querySelectorAll('button').forEach(x => x.classList.toggle('sel', x === b)); render(analyzeNow(lastData), file.name); status.textContent = ''; }
-        catch (e) { $el('report-wrap').style.display = 'none'; status.textContent = '解析できませんでした: ' + e.message; }
+        try { curLogIdx = +b.dataset.log; lastData = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, curLogIdx); pick.querySelectorAll('button').forEach(x => x.classList.toggle('sel', x === b)); render(analyzeNow(lastData), file.name); status.textContent = ''; }
+        catch (e) { $el('report-wrap').style.display = 'none'; $el('est-card').innerHTML = ''; status.textContent = '解析できませんでした: ' + e.message; }
       }));
-      data = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, defLog.log);
+      // default: the LAST valid flight (airborne >= 20 s); fall back to the last decodable flight
+      let chosenRes = null;
+      for (let i = logs.length - 1; i >= 0; i--) {
+        let d, r;
+        try { d = RFDecode.decodeLog(bblCtx.fl, bblCtx.buf, logs[i].log); r = analyzeNow(d); } catch (e) { continue; }
+        if (!chosenRes) { data = d; chosenRes = r; curLogIdx = logs[i].log; }
+        if (r.segment.gate && r.segment.gate.flightValid) { data = d; chosenRes = r; curLogIdx = logs[i].log; break; }
+      }
+      if (!chosenRes) throw new Error('読めるログがありません');
+      pick.querySelectorAll('button').forEach(x => x.classList.toggle('sel', +x.dataset.log === curLogIdx));
+      lastData = data; lastName = file.name;
+      render(chosenRes, file.name);
+      status.textContent = '';
+      return;
     }
     lastData = data; lastName = file.name;
     render(analyzeNow(data), file.name);

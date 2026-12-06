@@ -8,6 +8,8 @@ Drop a Rotorflight Blackbox log (.BBL) into your browser and see which frequenci
 
 # RF Blackbox Filter View
 
+**使う**： https://gbb01446-code.github.io/rf-blackbox-filter-view/index.html
+
 Rotorflight の Blackbox ログ（.BBL）をブラウザにドロップするだけで、フィルターがどの周波数をどれだけ消しているかを、実測スペクトルと理論の内訳で表示するツールです。
 
 **使い方**： `index.html` をブラウザで開き（または GitHub Pages の URL を開き）、.BBL ファイルをドロップするだけ。インストール不要、AI 不要、スクリプト環境不要。
