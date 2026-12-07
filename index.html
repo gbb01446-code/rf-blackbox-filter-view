@@ -67,7 +67,7 @@
 
 <footer>
   <p>読み方： <span class="badge b-fact">確実</span> 実測した事実 ／ <span class="badge b-maybe">可能性</span> ログからの解釈（要テストフライトで確認）。推奨は一度に1つだけ変更し、変更前後のログで比べるのが前提です。このツールは「自分のログで何が起きているか分かるまで」の入口版で、フライトの狙いや体感までは判断しません。</p>
-  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.6</p>
+  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.6.1</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7724,11 +7724,13 @@ function analyze(data, opts) {
     // --- RPM notch Q proposals (roll / pitch, main harmonics with an applied notch) ---
     const minHzP = st.rpmMinHz > 0 ? st.rpmMinHz : 20, fadeHzP = 1.25 * minHzP;
     const presetSteps = {}; // filled by the center-dominant branch / coverage scan, emitted after the loop
+    const seenLH = new Set(); // one proposal per (axis, harmonic): stacked or offset-pair notches share a line
     for (const A of [axes[0], axes[1]]) {
       if (!A || !A.rpmMain) continue;
       const axJ = A.name === 'roll' ? 'ロール' : 'ピッチ';
       for (const rn of A.rpmMain) {
         if (typeof rn.harm !== 'number' || rn.harm > 4) continue;
+        const lhKey = A.name + ':' + rn.harm; if (seenLH.has(lhKey)) continue; seenLH.add(lhKey);
         const L = A.lineResid.find(x => x.harm === rn.harm); if (!L) continue;
         const fader = Math.min(1, Math.max(0, (rn.fc - minHzP) / (fadeHzP - minHzP || 1)));
         if (L.center >= LINE_OK && L.center >= L.shoulder && scaleOk) {
