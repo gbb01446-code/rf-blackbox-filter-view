@@ -55,7 +55,7 @@
 <div class="card">
 <label>テールギア比（任意） <input id="tail-ratio" type="text" placeholder="例: 4.484" style="width:110px"></label>
 <label style="margin-left:14px">モーター比（任意） <input id="motor-ratio" type="text" placeholder="例: 5.714 または 120/21" style="width:160px"></label>
-<p class="muted">テール比はヨーのグラフとテール側 RPM ノッチの理論に、モーター比（メインギア歯数÷ピニオン歯数、「120/21」のような歯数入力も可）はモーター側 RPM ノッチの理論に使います。空欄なら従来通りです。入力した比は実測ピークと照合し、一致したときだけ反映します（プーリーやピニオンを変えた機体では実物の比を入れてください）。入力後にログを落とすか、読み込み済みなら比を変えるだけで再解析します。<br>比を入力しない場合、テール／モーターのノッチによる減衰は特定できないため、オレンジ（残差）の内数として表示されます。比を入れて実測と一致すると、その分が緑（理論）に移ります。</p>
+<p class="muted">テール比はヨーのグラフとテール側 RPM ノッチの理論に、モーター比（メインギア歯数÷ピニオン歯数、「120/21」のような歯数入力も可）はモーター側 RPM ノッチの理論に使います。通常は入力不要です： ログの実測から（テール, モーター）の候補をペアで推定し、自動で使います。候補が接戦のときは2候補を表示するので、合っている方を選んでください。手入力は最後の手段です。<br>入力した比は機体名ごとに保存され、次回から同じ機体のログに自動で使われます（プーリーやピニオンを変えたら、入力し直せば上書きされます）。使われている比が実測で裏付けできていない場合、その理論線は破線で描き「推定・未検証」と表示します。裏付けが取れた比は実線です。</p>
 </div>
 <div id="est-card" class="card"></div>
 <p id="status"></p>
@@ -67,7 +67,7 @@
 
 <footer>
   <p>読み方： <span class="badge b-fact">確実</span> 実測した事実 ／ <span class="badge b-maybe">可能性</span> ログからの解釈（要テストフライトで確認）。推奨は一度に1つだけ変更し、変更前後のログで比べるのが前提です。このツールは「自分のログで何が起きているか分かるまで」の入口版で、フライトの狙いや体感までは判断しません。</p>
-  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.6.1</p>
+  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.7</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7381,103 +7381,227 @@ function analyze(data, opts) {
   };
   let tailInfo = null;
   let motorInfo = null;
-  // ---------- gear-ratio estimation: candidates for the pilot to approve ----------
-  const estimates = { tail: null, motor: null };
+  // ---------- gear-ratio estimation (v0.7): PAIR scoring over (tail, motor) ----------
+  // Design (spec: filter-view-gear-estimation-spec.md, decided 2026-12-08):
+  // - (tail, motor) are scored as a PAIR; the same spectral line may not
+  //   serve both, and the assignment that explains more lines wins.
+  // - Plausibility priors are SOFT score weights, never hard gates:
+  //   tail 3.5-5.5x, motor 5-15x; outside, a penalty of 22 points per
+  //   octave of distance (cap 30). Soft because real outliers exist
+  //   (PROTOS380's motor is 5.714x, below a naive 6x floor).
+  // - The notch carve (yaw attenuation unexplained by LPF + main RPM
+  //   theory) is the strongest evidence: it marks where the FC itself
+  //   placed a notch. Bonus 1.5 x carve dB, only for a local maximum
+  //   with carve >= 3 dB (smaller bumps are theory-mismatch noise).
+  // - Tail candidates need 2x corroboration IN THE YAW spectrum (a yaw
+  //   detect-peak within +-1.5% of 2f); missing corroboration costs 8
+  //   points instead of a hard reject, so odd logs still get an answer.
+  // - Ratios are computed against the MEASURED 1x line (anchor) when the
+  //   logged headspeed scale is off by 2-8%: gear ratios are physical,
+  //   and the tool already flags such logs with the scale finding.
+  // Returns estimates.pair = { best, second, gap, close } so the UI can
+  // show both candidates when the top-2 scores are close (gap < 5).
+  const estimates = { tail: null, motor: null, pair: null, anchorHz: 0, scaleCorr: 1 };
+  let gearPeaks = [];      // pooled RAW detect-peaks (reused by verification)
+  let carveResidAt = null; // (f, tailF) -> yaw carve residual dB; tailF=0: no tail notch in theory
   if (rotorHz > 0) {
     const npkE = fs >= 900 ? 4096 : 2048;
     const specOfE = (w) => { const fr = [], pr = []; for (let k = 0; k < w.freqs.length; k++) if (w.freqs[k] >= 5 && w.freqs[k] <= 500) { fr.push(w.freqs[k]); pr.push(10 * Math.log10(w.psd[k] + 1e-12)); } return { fr, pr }; };
     const detectE = (fr, pr) => { const out = []; for (let i = 2; i < fr.length - 2; i++) { if (fr[i] < 15) continue; if (pr[i] >= pr[i - 1] && pr[i] >= pr[i + 1]) { const base = Math.max(Math.min(...pr.slice(Math.max(0, i - 12), i)), Math.min(...pr.slice(i + 1, i + 13))); if (pr[i] - base > 3) out.push({ f: fr[i], rawDb: pr[i] }); } } return out; };
-    const rawPeaks = [];
+    const perAxisSp = [], perAxisPeaks = [];
     let yawSp = null, yawSpA = null;
     for (let axx = 0; axx < 3; axx++) {
       const w = welch(get('gyroRAW[' + axx + ']').slice(ms, me), fs, npkE);
       if (!w) continue;
-      const sp = specOfE(w); rawPeaks.push(...detectE(sp.fr, sp.pr));
+      const sp = specOfE(w); perAxisSp[axx] = sp; perAxisPeaks[axx] = detectE(sp.fr, sp.pr);
+      gearPeaks.push(...perAxisPeaks[axx]);
       if (axx === 2) { yawSp = sp; const wa2 = welch(get('gyroADC[2]').slice(ms, me), fs, npkE); if (wa2) yawSpA = specOfE(wa2); }
     }
-    rawPeaks.sort((a, b) => a.f - b.f);
-    const clusters = [];
-    for (const pk of rawPeaks) { const last = clusters[clusters.length - 1]; if (last && pk.f - last.f <= 1.5) { if (pk.rawDb > last.rawDb) { last.f = pk.f; last.rawDb = pk.rawDb; } } else clusters.push({ f: pk.f, rawDb: pk.rawDb }); }
-    const isMainE = (f) => [1, 2, 3, 4, 5, 6].some(h => Math.abs(f / (h * rotorHz) - 1) < 0.03);
-    let tailEst = null;
-    for (const c of clusters) { const r = c.f / rotorHz; if (r < 3.0 || r > 6.5 || isMainE(c.f)) continue;
-      if (clusters.some(d => Math.abs(d.f / (2 * c.f) - 1) <= 0.015) && (!tailEst || c.rawDb > tailEst.rawDb)) tailEst = c; }
-    if (tailEst) estimates.tail = { ratio: tailEst.f / rotorHz, peakF: tailEst.f };
-    // notch-carve test on yaw: residual after LPF + main RPM theory + the tail
-    // notch at the estimated tail frequency (its swept carve must not be
-    // mistaken for a motor notch — that was the flight-#9 false positive).
-    let yawResidAtE = null;
+    // ---- carve machinery (yaw), theory = LPF + main RPM notches (+ tail notch at tailF) ----
     if (yawSp && yawSpA) {
       const F2 = Float64Array.from(yawSp.fr);
       const empDb2 = smoothDb(Float64Array.from(yawSpA.pr.map((v, i) => v - yawSp.pr[i])));
       const l1 = lpfDb(F2, st.lpf1Type, st.lpf1Hz), l2 = lpfDb(F2, st.lpf2Type, st.lpf2Hz);
-      const rpm2 = new Float64Array(F2.length);
       const srcs2 = arr(H['gyro_rpm_notch_source_yaw']), qs2 = arr(H['gyro_rpm_notch_q_yaw']);
       const minHz2 = st.rpmMinHz > 0 ? st.rpmMinHz : 20, fadeHz2 = 1.25 * minHz2;
-      const addNotch = (fc, q) => { if (!(fc > 0) || !(q > 0)) return; const fd = Math.min(1, Math.max(0, (fc - minHz2) / (fadeHz2 - minHz2 || 1))); const nd = notchDb(F2, fc, q, fd); for (let i = 0; i < F2.length; i++) rpm2[i] += nd[i]; };
+      const mainRpm = new Float64Array(F2.length);
       for (let b = 0; b < srcs2.length; b++) { const s2v = srcs2[b], q = (qs2[b] || 0) / 10;
-        if (s2v >= 11 && s2v <= 14) addNotch(rotorHz * (s2v - 10), q); }
-      if (tailEst) { let qT = 0; for (let b = 0; b < srcs2.length; b++) if (srcs2[b] === 21) qT = (qs2[b] || 0) / 10; addNotch(tailEst.f, qT); addNotch(2 * tailEst.f, qT); }
-      yawResidAtE = (f0) => { let bi = 0; for (let i = 0; i < F2.length; i++) if (Math.abs(F2[i] - f0) < Math.abs(F2[bi] - f0)) bi = i; const emp = Math.min(60, Math.max(0, -empDb2[bi])); return Math.max(0, emp + (l1[bi] + l2[bi]) + rpm2[bi]); };
+        if (s2v >= 11 && s2v <= 14 && q > 0) { const fc = rotorHz * (s2v - 10); const fd = Math.min(1, Math.max(0, (fc - minHz2) / (fadeHz2 - minHz2 || 1))); const nd = notchDb(F2, fc, q, fd); for (let i = 0; i < F2.length; i++) mainRpm[i] += nd[i]; } }
+      let qT2 = 0, qT22 = 0; for (let b = 0; b < srcs2.length; b++) { if (srcs2[b] === 21) qT2 = (qs2[b] || 0) / 10; if (srcs2[b] === 22) qT22 = (qs2[b] || 0) / 10; }
+      const carveCache = new Map();
+      carveResidAt = (f0, tailF) => {
+        const key = tailF > 0 ? tailF.toFixed(1) : '0';
+        if (!carveCache.has(key)) {
+          const rpmA = Float64Array.from(mainRpm);
+          if (tailF > 0) for (const [fc, qq] of [[tailF, qT2], [2 * tailF, qT22]]) { if (!(qq > 0)) continue; const fd = Math.min(1, Math.max(0, (fc - minHz2) / (fadeHz2 - minHz2 || 1))); const nd = notchDb(F2, fc, qq, fd); for (let i = 0; i < F2.length; i++) rpmA[i] += nd[i]; }
+          carveCache.set(key, rpmA);
+        }
+        const rpmA = carveCache.get(key);
+        let bi = 0; for (let i = 0; i < F2.length; i++) if (Math.abs(F2[i] - f0) < Math.abs(F2[bi] - f0)) bi = i;
+        const emp = Math.min(60, Math.max(0, -empDb2[bi]));
+        return Math.max(0, emp + (l1[bi] + l2[bi]) + rpmA[bi]);
+      };
     }
-    if (yawResidAtE) { let bestM = null;
-      for (const c of clusters) { const r = c.f / rotorHz; if (r < 3.5 || r > 9.5 || isMainE(c.f)) continue;
-        if (tailEst && (Math.abs(c.f / tailEst.f - 1) < 0.05 || Math.abs(c.f / (2 * tailEst.f) - 1) < 0.05)) continue;
-        const rc = yawResidAtE(c.f);
-        if (rc >= 1.0 && rc >= yawResidAtE(c.f * 0.97) && rc >= yawResidAtE(c.f * 1.03) && (!bestM || rc > bestM.rc)) bestM = { c, rc }; }
-      if (bestM) estimates.motor = { ratio: bestM.c.f / rotorHz, peakF: bestM.c.f }; }
+    // ---- candidate line groups ----
+    // Sources: detect-peaks of the pooled (max-across-axes) spectrum,
+    // detect-peaks of each single axis, and local maxima of the carve
+    // profile (a notch position is a line position even when the line
+    // itself is buried in another axis's broadband). Peaks within 2.5%
+    // are merged into one group (a headspeed-smeared line is one
+    // physical line); the group frequency is the power-weighted
+    // centroid, its strength the summed power.
+    const groups = [];
+    let poolDbAt = null, poolMedDb = -30;
+    if (perAxisSp[0]) {
+      const frG = perAxisSp[0].fr, nbG = frG.length;
+      const pool = new Float64Array(nbG);
+      for (let i = 0; i < nbG; i++) { let m = -Infinity; for (const sp of perAxisSp) if (sp && sp.pr[i] > m) m = sp.pr[i]; pool[i] = m; }
+      poolDbAt = (f0) => { let bi = 0; for (let i = 0; i < nbG; i++) if (Math.abs(frG[i] - f0) < Math.abs(frG[bi] - f0)) bi = i; return pool[bi]; };
+      { const ys = []; for (let i = 0; i < nbG; i++) if (frG[i] >= 100) ys.push(pool[i]); if (ys.length) poolMedDb = medianOf(ys); }
+      const peakSet = new Map(); // f (0.1 Hz key) -> dB
+      const addPeak = (f, db) => { const k = Math.round(f * 10); if (!peakSet.has(k) || peakSet.get(k) < db) peakSet.set(k, db); };
+      for (const pk of detectE(frG, Array.from(pool))) addPeak(pk.f, pk.rawDb);
+      for (let axx = 0; axx < 3; axx++) for (const pk of (perAxisPeaks[axx] || [])) addPeak(pk.f, pk.rawDb);
+      if (carveResidAt) for (let i = 0; i < nbG; i++) { const f = frG[i]; if (f < 60) continue; const cv = carveResidAt(f, 0); if (cv >= 3 && cv >= carveResidAt(f * 0.97, 0) && cv >= carveResidAt(f * 1.03, 0)) addPeak(f, poolDbAt(f)); }
+      const cands = [...peakSet.entries()].map(([k, db]) => ({ f: k / 10, lineDb: db })).sort((a, b) => a.f - b.f);
+      for (const cd of cands) {
+        if (cd.f < 30) continue;
+        const g = groups[groups.length - 1];
+        // merge within 2.5% of the previous peak, but cap the total span
+        // at 4%: dense peak fields must not chain-merge into mega-groups.
+        if (g && cd.f / g.fLast - 1 < 0.025 && cd.f / g.fFirst - 1 < 0.05) { g.members.push(cd); g.fLast = cd.f; }
+        else groups.push({ members: [cd], fLast: cd.f, fFirst: cd.f });
+      }
+      for (const g of groups) {
+        let pw = 0, fw = 0;
+        for (const m of g.members) { const p = Math.pow(10, m.lineDb / 10); pw += p; fw += p * m.f; }
+        g.f = fw / pw; g.lineDb = 10 * Math.log10(pw);
+        g.axDb = perAxisSp.map(sp => { if (!sp) return -Infinity; let best = -Infinity; for (let i = 0; i < sp.fr.length; i++) if (Math.abs(sp.fr[i] / g.f - 1) <= 0.012 && sp.pr[i] > best) best = sp.pr[i]; return best; }); // per-axis strength AT the centroid only — taking the max across a wide group's whole span would let fragments borrow each other's strength
+        const srt = [...g.axDb].sort((a, b) => a - b); g.medDb = srt[1];
+      }
+    }
+    // ---- measured 1x anchor (headspspeed-scale correction) ----
+    let anchorHz = rotorHz;
+    { let bestA = null; for (const g of groups) if (g.f > rotorHz * 0.85 && g.f < rotorHz * 1.15 && (!bestA || g.lineDb > bestA.lineDb)) bestA = g;
+      if (bestA && Math.abs(bestA.f / rotorHz - 1) > 0.02 && Math.abs(bestA.f / rotorHz - 1) < 0.08) anchorHz = bestA.f; }
+    estimates.anchorHz = anchorHz; estimates.scaleCorr = anchorHz / rotorHz;
+    // ---- scoring ----
+    const priorPen = (r, lo, hi) => r < lo ? Math.min(30, 22 * Math.log2(lo / r)) : r > hi ? Math.min(30, 22 * Math.log2(r / hi)) : 0;
+    const isMainA = (f, tol) => { const h = Math.round(f / anchorHz); return h >= 1 && Math.abs(f / (h * anchorHz) - 1) <= tol; };
+    let yawMed = -30;
+    if (yawSp) { const ys = []; for (let i = 0; i < yawSp.fr.length; i++) if (yawSp.fr[i] >= 100) ys.push(yawSp.pr[i]); if (ys.length) yawMed = medianOf(ys); }
+    const yawPeakDbNear = (f0) => { let best = null; for (const pk of (perAxisPeaks[2] || [])) if (Math.abs(pk.f / f0 - 1) <= 0.015 && (best === null || pk.rawDb > best)) best = pk.rawDb; return best; };
+    const carveBonus = (f, tailF) => { if (!carveResidAt) return 0; const cv = carveResidAt(f, tailF); if (cv < 1.5) return 0; return (cv >= carveResidAt(f * 0.97, tailF) && cv >= carveResidAt(f * 1.03, tailF)) ? Math.min(30, 2.5 * cv) : 0; };
+    const tailCands = [];
+    for (const g of groups) {
+      const r = g.f / anchorHz; if (r < 3.2 || r > 6.2) continue;
+      const mainCo = isMainA(g.f, 0.015);
+      if (mainCo && !(r >= 3.8 && r <= 4.25)) continue; // main-coincident, except a possible true-4.0 tail overlapping main 4x
+      let s = g.lineDb + carveBonus(g.f, 0);
+      const y2 = yawPeakDbNear(2 * g.f);
+      if (y2 !== null) s += Math.max(-4, Math.min(6, 0.25 * (y2 - yawMed))); else s -= 8; // yaw 2x corroboration (spec: same axis)
+      if (poolDbAt) s += Math.max(-4, Math.min(6, 0.25 * (poolDbAt(2 * g.f) - poolMedDb))); // a real tail line usually also shows a 2x line somewhere in the pooled spectrum
+      s -= priorPen(r, 3.5, 5.5);
+      if (mainCo) s -= 2;
+      tailCands.push({ g, ratio: r, score: s });
+    }
+    tailCands.sort((a, b) => b.score - a.score);
+    const motorScore = (g, tailF) => {
+      const r = g.f / anchorHz;
+      const cb = carveBonus(g.f, tailF);
+      let s = 0.5 * g.medDb + cb + 9; // +9: prior odds — a line detectable in >=2 axes inside the motor prior range is more likely the motor than not; the constant only sets the include/exclude threshold vs "no motor", never the ranking among motor candidates. Presence is median-across-axes only: a broad single-axis plateau must not outscore a weaker but genuinely 3-axis line (its power sum is huge); total line power enters only as a 0.02-weighted tie-break nudge in the pair sort.
+      s -= priorPen(r, 5, 15);
+      // Integer-coincident lines are ambiguous with a main harmonic — but
+      // only when there is no carve: a carve at an integer multiple cannot
+      // come from a main-harmonic notch (the carve theory already contains
+      // every configured main notch), so a carved line there is a real
+      // tail/motor notch and the ambiguity is resolved.
+      if (cb === 0 && isMainA(g.f, 0.015)) s -= 6;
+      // Near tail 2x (3.5-5.5% off; inside 3.5% is hard-excluded in the
+      // pair loop): a tail-2x smear fragment looks exactly like this.
+      // A carve proves a real notch and waives the penalty (RS5Ultra's
+      // motor sits 4.3% below tail 2x and survives on its carve).
+      if (cb === 0 && tailF > 0) { const d2 = Math.abs(g.f / (2 * tailF) - 1); if (d2 >= 0.035 && d2 < 0.055) s -= 8; }
+      return s;
+    };
+    const motorCands = [];
+    for (const g of groups) { const r = g.f / anchorHz; if (r < 4.2 || r > 16) continue; motorCands.push({ g, ratio: r, s0: motorScore(g, 0) }); }
+    motorCands.sort((a, b) => b.s0 - a.s0);
+    const pairList = [];
+    for (const t of [null, ...tailCands.slice(0, 5)]) for (const m of [null, ...motorCands.slice(0, 5)]) {
+      if (!t && !m) continue;
+      if (t && m && (Math.abs(m.g.f / t.g.f - 1) < 0.07 || Math.abs(m.g.f / (2 * t.g.f) - 1) < 0.035)) continue; // same line may not serve both; the tail line's own shoulder (to +7%) and its 2x neighbourhood (3.5%) cannot be the motor either — the 2x window stays narrow because a real motor can sit ~4% below tail 2x (RS5Ultra: motor 223 Hz vs tail-2x 233 Hz)
+      const mScore = m ? motorScore(m.g, t ? t.g.f : 0) : 0;
+      pairList.push({ t, m, mScore, score: (t ? t.score : 0) + mScore + (m ? 0.02 * m.g.lineDb : 0) }); // 0.02 x lineDb: tie-break nudge only (see motorScore comment)
+    }
+    pairList.sort((a, b) => b.score - a.score);
+    const pubPair = (p) => ({ tail: p.t ? { ratio: p.t.ratio, peakF: p.t.g.f, score: p.t.score } : null, motor: p.m ? { ratio: p.m.ratio, peakF: p.m.g.f, score: p.mScore } : null, score: p.score });
+    if (pairList.length && pairList[0].score > 0) {
+      const best = pairList[0];
+      // The runner-up only counts as a competitor (close call) if the side
+      // it changes is itself a plausible alternative: its side score must
+      // reach 60% of the winner's side score (or >= 3 when the winner has
+      // no such side). A junk alternative does not make a close call.
+      const sideOk = (pSide, bSide) => bSide ? (pSide ? pSide.score >= 0.6 * bSide.score : false) : (pSide ? pSide.score >= 3 : true);
+      let second = null;
+      for (const p of pairList.slice(1)) {
+        const dT = (p.t ? p.t.ratio : 0) - (best.t ? best.t.ratio : 0), dM = (p.m ? p.m.ratio : 0) - (best.m ? best.m.ratio : 0);
+        const baseT = best.t ? best.t.ratio : 1, baseM = best.m ? best.m.ratio : 1;
+        const differs = Math.abs(dT / baseT) > 0.02 || Math.abs(dM / baseM) > 0.02 || (!!p.t !== !!best.t) || (!!p.m !== !!best.m);
+        if (!differs) continue;
+        const pT = p.t ? { score: p.t.score } : null, bT = best.t ? { score: best.t.score } : null;
+        const pM = p.m ? { score: p.mScore } : null, bM = best.m ? { score: best.mScore } : null;
+        if (sideOk(pT, bT) && sideOk(pM, bM)) { second = p; break; }
+      }
+      const gap = second ? best.score - second.score : Infinity;
+      estimates.pair = { best: pubPair(best), second: second ? pubPair(second) : null, gap, close: !!second && gap < 5 };
+      estimates.tail = estimates.pair.best.tail; estimates.motor = estimates.pair.best.motor;
+    }
   }
 
   const axNames = ['roll', 'pitch', 'yaw'];
   const tailRatio = (opts && +opts.tailRatio > 1) ? +opts.tailRatio : null;
   const motorRatio = (opts && +opts.motorRatio > 1) ? +opts.motorRatio : null;
+  // v0.7: verification is DISPLAY-ONLY (3-state) and never gates the
+  // analysis. A ratio that came from this flight's own estimate (or the
+  // pilot's pick between the top-2 pairs) is never "contradicted" by
+  // that same estimate; contradiction is reserved for entered/saved
+  // values that the flight's own pair estimate confidently disagrees
+  // with (>2%).
+  const fromEst = (opts && opts.gearFromEstimate) || {};
+  const tailContra = !!(tailRatio && !fromEst.tail && estimates.tail && Math.abs(estimates.tail.ratio / tailRatio - 1) > 0.02);
+  const motorContra = !!(motorRatio && !fromEst.motor && estimates.motor && Math.abs(estimates.motor.ratio / motorRatio - 1) > 0.02);
+  if (tailRatio && rotorHz > 0) {
+    tailInfo = { ratio: tailRatio, predHz: rotorHz * tailRatio, verified: false, peakF: 0, stage: 'noPeak', state: 'unconfirmed' };
+    let best = null;
+    for (const pk of gearPeaks) if (Math.abs(pk.f / tailInfo.predHz - 1) <= 0.015 && (!best || pk.rawDb > best.rawDb)) best = pk;
+    if (best) { tailInfo.verified = true; tailInfo.peakF = best.f; tailInfo.stage = 'ok'; tailInfo.state = 'verified'; }
+    else if (tailContra) tailInfo.state = 'contradicted';
+  }
   if (motorRatio && rotorHz > 0) {
-    motorInfo = { ratio: motorRatio, predHz: rotorHz * motorRatio, verified: false, peakF: 0, stage: 'noPeak' };
-    const npk = fs >= 900 ? 4096 : 2048;
-    const specOf = (w) => { const fr = [], pr = []; for (let k = 0; k < w.freqs.length; k++) if (w.freqs[k] >= 5 && w.freqs[k] <= 500) { fr.push(w.freqs[k]); pr.push(10 * Math.log10(w.psd[k] + 1e-12)); } return { fr, pr }; };
-    const detect = (fr, pr) => { const out = []; for (let i = 2; i < fr.length - 2; i++) { if (fr[i] < 15) continue; if (pr[i] >= pr[i - 1] && pr[i] >= pr[i + 1]) { const base = Math.max(Math.min(...pr.slice(Math.max(0, i - 12), i)), Math.min(...pr.slice(i + 1, i + 13))); if (pr[i] - base > 3) out.push({ f: fr[i], rawDb: pr[i] }); } } return out; };
-    let cand = [];
-    let yawSpecR = null, yawSpecA = null;
-    for (let axx = 0; axx < 3; axx++) {
-      const w = welch(get('gyroRAW[' + axx + ']').slice(ms, me), fs, npk);
-      if (!w) continue;
-      const sp = specOf(w); cand = cand.concat(detect(sp.fr, sp.pr));
-      if (axx === 2) { yawSpecR = sp; const wa2 = welch(get('gyroADC[2]').slice(ms, me), fs, npk); if (wa2) yawSpecA = specOf(wa2); }
-    }
+    motorInfo = { ratio: motorRatio, predHz: rotorHz * motorRatio, verified: false, peakF: 0, stage: 'noPeak', state: 'unconfirmed' };
     // v0.5.1: search INSIDE the +/-1.5% gate only, and judge each candidate
-    // peak by the notch carve itself. The old code picked the strongest peak
-    // within +/-4% first and gated afterwards, so in a smeared band a
-    // stronger neighbour hijacked the pick and a correct ratio failed.
-    const inGate = cand.filter(pk => Math.abs(pk.f / motorInfo.predHz - 1) <= 0.015);
+    // peak by the notch carve itself (a stronger neighbour outside the gate
+    // must not hijack the pick and fail a correct ratio).
+    const inGate = gearPeaks.filter(pk => Math.abs(pk.f / motorInfo.predHz - 1) <= 0.015);
     if (inGate.length) { motorInfo.stage = 'noCarve'; motorInfo.peakF = inGate.reduce((a, b) => b.rawDb > a.rawDb ? b : a).f; }
-    if (inGate.length && yawSpecR && yawSpecA) {
-      // notch signature: the FC's own motor notch carves extra attenuation at the true motor
-      // frequency that LPF + main/tail RPM theory cannot explain (residual local max on yaw).
-      const F2 = Float64Array.from(yawSpecR.fr);
-      const empDb2 = smoothDb(Float64Array.from(yawSpecA.pr.map((v, i) => v - yawSpecR.pr[i])));
-      const l1 = lpfDb(F2, st.lpf1Type, st.lpf1Hz), l2 = lpfDb(F2, st.lpf2Type, st.lpf2Hz);
-      const rpm2 = new Float64Array(F2.length);
-      const srcs2 = arr(H['gyro_rpm_notch_source_yaw']), qs2 = arr(H['gyro_rpm_notch_q_yaw']);
-      const minHz2 = st.rpmMinHz > 0 ? st.rpmMinHz : 20, fadeHz2 = 1.25 * minHz2;
-      for (let b = 0; b < srcs2.length; b++) { const s = srcs2[b], q = (qs2[b] || 0) / 10;
-        if (s >= 11 && s <= 14 && q > 0) { const fc = rotorHz * (s - 10); const fd = Math.min(1, Math.max(0, (fc - minHz2) / (fadeHz2 - minHz2 || 1))); const nd = notchDb(F2, fc, q, fd); for (let i = 0; i < F2.length; i++) rpm2[i] += nd[i]; } }
-      // v0.5.1: include the tail notch in the carve theory, exactly as the
-      // estimator does. Without it, the tail notch's skirt tilts the residual
-      // around the motor frequency and the carve can fail the local-max test
-      // even for a correct ratio.
+    if (inGate.length && carveResidAt) {
+      // notch signature: the FC's own motor notch carves extra attenuation
+      // at the true motor frequency that LPF + main/tail RPM theory cannot
+      // explain (residual local max on yaw). The tail notch is part of the
+      // carve theory (v0.5.1: its skirt otherwise tilts the residual around
+      // the motor frequency and a correct ratio can fail the local-max test).
       const tailFqV = tailRatio ? rotorHz * tailRatio : (estimates.tail ? estimates.tail.peakF : 0);
-      if (tailFqV > 0) { let qT = 0; for (let b = 0; b < srcs2.length; b++) if (srcs2[b] === 21) qT = (qs2[b] || 0) / 10;
-        if (qT > 0) { const addNV = (fc) => { const fd = Math.min(1, Math.max(0, (fc - minHz2) / (fadeHz2 - minHz2 || 1))); const nd = notchDb(F2, fc, qT, fd); for (let i = 0; i < F2.length; i++) rpm2[i] += nd[i]; }; addNV(tailFqV); addNV(2 * tailFqV); } }
-      const residAt = (f0) => { let bi = 0; for (let i = 0; i < F2.length; i++) if (Math.abs(F2[i] - f0) < Math.abs(F2[bi] - f0)) bi = i; const emp = Math.min(60, Math.max(0, -empDb2[bi])); return Math.max(0, emp + (l1[bi] + l2[bi]) + rpm2[bi]); };
       let bestC = null;
-      for (const pk of inGate) { const rc = residAt(pk.f); if (rc >= 1.0 && rc >= residAt(pk.f * 0.97) && rc >= residAt(pk.f * 1.03) && (!bestC || rc > bestC.rc)) bestC = { f: pk.f, rc }; }
-      if (bestC) { motorInfo.verified = true; motorInfo.peakF = bestC.f; motorInfo.stage = 'ok'; }
+      for (const pk of inGate) { const rc = carveResidAt(pk.f, tailFqV); if (rc >= 1.0 && rc >= carveResidAt(pk.f * 0.97, tailFqV) && rc >= carveResidAt(pk.f * 1.03, tailFqV) && (!bestC || rc > bestC.rc)) bestC = { f: pk.f, rc }; }
+      if (bestC) { motorInfo.verified = true; motorInfo.peakF = bestC.f; motorInfo.stage = 'ok'; motorInfo.state = 'verified'; }
     }
+    if (!motorInfo.verified && motorContra) motorInfo.state = 'contradicted';
   }
 
   const axes = [];
   for (let ax = 0; ax < 3; ax++) {
-    if (ax === 2 && !(tailInfo && tailInfo.verified)) break;
+    if (ax === 2 && !tailRatio) break; // v0.7: yaw runs whenever a tail ratio is in use, verified or not (dashed theory when unverified)
     const raw = get('gyroRAW[' + ax + ']').slice(ms, me);
     const adc = get('gyroADC[' + ax + ']').slice(ms, me);
     const nperseg = fs >= 900 ? 4096 : 2048;
@@ -7500,15 +7624,7 @@ function analyze(data, opts) {
       }
     }
     peaks.sort((a, b) => b.rawDb - a.rawDb);
-    if (ax === 0) {
-      tailInfo = { ratio: tailRatio, predHz: tailRatio ? rotorHz * tailRatio : 0, verified: false, peakF: 0, stage: 'noPeak' };
-      if (tailRatio && rotorHz > 0) {
-        let best = null;
-        for (const pk of peaks) { if (Math.abs(pk.f / tailInfo.predHz - 1) <= 0.015 && (!best || pk.rawDb > best.rawDb)) best = pk; }
-        if (best) { tailInfo.verified = true; tailInfo.peakF = best.f; tailInfo.stage = 'ok'; }
-      }
-    }
-    // motorInfo is precomputed before the axis loop (peak + notch-signature verification)}
+    // tailInfo / motorInfo are precomputed before the axis loop (v0.7)
     // theory
     const l1 = lpfDb(F, st.lpf1Type, st.lpf1Hz), l2 = lpfDb(F, st.lpf2Type, st.lpf2Hz);
     const lpf = new Float64Array(F.length); for (let i = 0; i < F.length; i++) lpf[i] = l1[i] + l2[i];
@@ -7524,13 +7640,13 @@ function analyze(data, opts) {
         const nd = notchDb(F, fc, q, fader);
         for (let i = 0; i < F.length; i++) rpm[i] += nd[i];
         rpmMain.push({ harm: s - 10, fc, q });
-      } else if ((s === 21 || s === 22) && q > 0 && tailInfo && tailInfo.verified) {
+      } else if ((s === 21 || s === 22) && q > 0 && tailRatio) {
         const fc = rotorHz * tailRatio * (s - 20);
         const fader = Math.min(1, Math.max(0, (fc - minHz) / (fadeHz - minHz || 1)));
         const nd = notchDb(F, fc, q, fader);
         for (let i = 0; i < F.length; i++) rpm[i] += nd[i];
         rpmMain.push({ harm: 'T' + (s - 20), fc, q });
-      } else if (s === 10 && q > 0 && motorInfo && motorInfo.verified) {
+      } else if (s === 10 && q > 0 && motorRatio) {
         const fc = rotorHz * motorRatio;
         const fader = Math.min(1, Math.max(0, (fc - minHz) / (fadeHz - minHz || 1)));
         const nd = notchDb(F, fc, q, fader);
@@ -7557,7 +7673,7 @@ function analyze(data, opts) {
     if (rotorHz > 0) { let sc = 0, nc = 0, ss2 = 0, ns = 0;
       for (let i = 0; i < F.length; i++) for (const h of [1, 2]) { const d = Math.abs(F[i] - h * rotorHz); if (d <= 0.5) { sc += residAtt[i]; nc++; } else if (d >= 3 && d <= 8) { ss2 += residAtt[i]; ns++; } }
       if (nc) residC = sc / nc; if (ns) residS = ss2 / ns; }
-    axes.push({ ax, name: axNames[ax], freqs, psdR, psdA, empAtt, lpfAtt, rpmAtt, statAtt, residAtt, peaks: peaks.slice(0, 8), delayMs, floorRms, residC, residS, rpmMain, hasTail: !!(tailInfo && tailInfo.verified), tailHz: (tailInfo && tailInfo.verified) ? rotorHz * tailRatio : 0, motorHz: (motorInfo && motorInfo.verified) ? rotorHz * motorRatio : 0 });
+    axes.push({ ax, name: axNames[ax], freqs, psdR, psdA, empAtt, lpfAtt, rpmAtt, statAtt, residAtt, peaks: peaks.slice(0, 8), delayMs, floorRms, residC, residS, rpmMain, hasTail: !!tailRatio, tailHz: tailRatio ? rotorHz * tailRatio : 0, motorHz: motorRatio ? rotorHz * motorRatio : 0, tailUnv: !!(tailRatio && tailInfo && tailInfo.state !== 'verified'), motorUnv: !!(motorRatio && motorInfo && motorInfo.state !== 'verified') });
   }
 
   // findings
@@ -7571,11 +7687,11 @@ function analyze(data, opts) {
     findings.push({ warn: true, title: 'このフライトは判定に適しません（要確認）', body: parts.join('。') + '。物差しになる回転数が安定していないため、このフライトではフィルターの良し悪しの判定は出しません。グラフは参考表示です。', action: '回転数が安定した通常フライト（バンクで落ち着いて飛んだ区間が10秒以上あるログ）で見直す。' });
   }
   const roll = axes[0];
-  // v0.5.1 three-state verification: verified / unconfirmed (no evidence in
-  // this flight — NOT a wrong ratio) / contradicted (the flight's own
-  // estimate disagrees with the input by >2% — only then 要確認).
-  const tailContra = !!(tailRatio && estimates.tail && Math.abs(estimates.tail.ratio / tailRatio - 1) > 0.02);
-  const motorContra = !!(motorRatio && estimates.motor && Math.abs(estimates.motor.ratio / motorRatio - 1) > 0.02);
+  // v0.7 three-state verification (display only, never gates the analysis):
+  // verified / unconfirmed (no evidence in this flight — NOT a wrong
+  // ratio) / contradicted (the flight's own pair estimate disagrees with
+  // an entered or saved value by >2%). tailContra / motorContra are
+  // computed next to tailInfo / motorInfo above.
   if (!gate.bad && roll && rotorHz > 0) {
     // 1x alignment: strongest RAW peak within 0.8-1.2x of expected 1x (roll or pitch)
     let align = null;
@@ -7592,13 +7708,13 @@ function analyze(data, opts) {
     }
     if (tailRatio && tailInfo) {
       if (tailInfo.verified) findings.push({ title: 'テールギア比は実測と一致しています', body: `入力比 ${tailRatio} から予測されるテール 1× は ${tailInfo.predHz.toFixed(1)} Hz、実測の強いピークは ${tailInfo.peakF.toFixed(1)} Hz（比率 ${((tailInfo.peakF / tailInfo.predHz)).toFixed(3)}）。テール側 RPM ノッチを理論に含め、ヨーのグラフも表示しています。`, action: 'この比のまま使う。' });
-      else if (tailContra) findings.push({ warn: true, title: '入力したテールギア比が実測候補と合いません（要確認）', body: `入力比 ${tailRatio}（予測 ${tailInfo.predHz.toFixed(1)} Hz）の近くに強いピークがなく、このフライトの実測からは ≈${estimates.tail.ratio.toFixed(2)}（ピーク ${estimates.tail.peakF.toFixed(1)} Hz）が候補に出ています。入力と実測候補が食い違うため、テール理論とヨーのグラフは出していません。`, action: 'プーリーの歯数から求めた実際のギア比と、推定候補のどちらが正しいか確認する。' });
-      else findings.push({ title: 'このフライトではテールギア比を確認できませんでした', body: `入力比 ${tailRatio} から予測されるテール 1× は ${tailInfo.predHz.toFixed(1)} Hz ですが、このフライトの区間ではその近くに強いピークが確認できませんでした。比が正しくても、テールの線が弱いフライトでは起こります（比の誤りを意味しません）。テール分は残差の内数のままです。`, action: '比を変える必要はありません。切り分けたい場合は、負荷の変化が大きいフライトで再度確認する。' });
+      else if (tailContra) findings.push({ warn: true, title: '入力したテールギア比が実測候補と合いません（要確認）', body: `入力比 ${tailRatio}（予測 ${tailInfo.predHz.toFixed(1)} Hz）の近くに強いピークがなく、このフライトの実測からは ≈${estimates.tail.ratio.toFixed(2)}（ピーク ${estimates.tail.peakF.toFixed(1)} Hz）が候補に出ています。どちらが正しいか決着するまでは、入力比のまま、テール理論とヨーのグラフを「推定・未検証」として表示しています。`, action: 'プーリーの歯数から求めた実際のギア比と、推定候補のどちらが正しいか確認する。' });
+      else findings.push({ title: 'このフライトではテールギア比を確認できませんでした', body: `入力比 ${tailRatio} から予測されるテール 1× は ${tailInfo.predHz.toFixed(1)} Hz ですが、このフライトの区間ではその近くに強いピークが確認できませんでした。比が正しくても、テールの線が弱いフライトでは起こります（比の誤りを意味しません）。テール理論とヨーのグラフは、入力比を使い「推定・未検証」として表示しています。`, action: '比を変える必要はありません。切り分けたい場合は、負荷の変化が大きいフライトで再度確認する。' });
     }
     if (motorRatio && motorInfo) {
       if (motorInfo.verified) findings.push({ title: 'モーター比は実測と一致しています', body: `入力比 ${motorRatio} から予測されるモーター回転は ${motorInfo.predHz.toFixed(1)} Hz、実測のピークは ${motorInfo.peakF.toFixed(1)} Hz（比率 ${(motorInfo.peakF / motorInfo.predHz).toFixed(3)}）。モーター側 RPM ノッチを理論に含めています。`, action: 'この比のまま使う。' });
-      else if (motorContra) findings.push({ warn: true, title: '入力したモーター比が実測候補と合いません（要確認）', body: `入力比 ${motorRatio}（予測 ${motorInfo.predHz.toFixed(1)} Hz）は照合できず、このフライトの実測からは ≈${estimates.motor.ratio.toFixed(2)}（ピーク ${estimates.motor.peakF.toFixed(1)} Hz）が候補に出ています。入力と実測候補が食い違うため、モーター理論は入れていません。`, action: 'メインギアとピニオンの歯数から求めた実際の比と、推定候補のどちらが正しいか確認する。' });
-      else findings.push({ title: 'このフライトではモーター比を確認できませんでした', body: `入力比 ${motorRatio}（予測 ${motorInfo.predHz.toFixed(1)} Hz）について、${motorInfo.stage === 'noCarve' ? `ピークは ${motorInfo.peakF.toFixed(1)} Hz にありますが、ノッチの彫り（ヨーの残差の山）が基準に届かず、モーター側ノッチの存在を確認できませんでした` : 'その近く（±1.5%）に立つピークが確認できませんでした'}。比が正しくても、モーターの線が弱いフライトでは起こります（比の誤りを意味しません）。モーター分は残差の内数のままです。`, action: '比を変える必要はありません。切り分けたい場合は、負荷の変化が大きいフライトで再度確認する。' });
+      else if (motorContra) findings.push({ warn: true, title: '入力したモーター比が実測候補と合いません（要確認）', body: `入力比 ${motorRatio}（予測 ${motorInfo.predHz.toFixed(1)} Hz）は照合できず、このフライトの実測からは ≈${estimates.motor.ratio.toFixed(2)}（ピーク ${estimates.motor.peakF.toFixed(1)} Hz）が候補に出ています。どちらが正しいか決着するまでは、入力比のまま、モーター理論を「推定・未検証」として表示しています。`, action: 'メインギアとピニオンの歯数から求めた実際の比と、推定候補のどちらが正しいか確認する。' });
+      else findings.push({ title: 'このフライトではモーター比を確認できませんでした', body: `入力比 ${motorRatio}（予測 ${motorInfo.predHz.toFixed(1)} Hz）について、${motorInfo.stage === 'noCarve' ? `ピークは ${motorInfo.peakF.toFixed(1)} Hz にありますが、ノッチの彫り（ヨーの残差の山）が基準に届かず、モーター側ノッチの存在を確認できませんでした` : 'その近く（±1.5%）に立つピークが確認できませんでした'}。比が正しくても、モーターの線が弱いフライトでは起こります（比の誤りを意味しません）。モーター理論は、入力比を使い「推定・未検証」として表示しています。`, action: '比を変える必要はありません。切り分けたい場合は、負荷の変化が大きいフライトで再度確認する。' });
     }
     // strongest peak overall (roll)
     const top = roll.peaks[0];
@@ -7623,13 +7739,13 @@ function analyze(data, opts) {
     }
   }
   const yawAx = axes.find(a => a.name === 'yaw');
-  if (!gate.bad && yawAx && tailInfo && tailInfo.verified) {
+  if (!gate.bad && yawAx && tailInfo) {
     const top = yawAx.peaks[0];
     if (top) {
       const k = Math.round(top.f / tailInfo.predHz);
       const isTail = k >= 1 && Math.abs(top.f / tailInfo.predHz - k) < 0.04;
       const kind = isTail ? `テールローター ${k}×` : 'テール倍数に一致しないピーク';
-      findings.push({ title: `ヨーでいちばん大きな山： ${top.f.toFixed(0)} Hz（${kind}）`, body: `生値 ${top.rawDb.toFixed(0)} dB → フィルター後 ${top.adcDb.toFixed(0)} dB（減衰 ${top.attDb.toFixed(0)} dB）。`, action: top.attDb >= 25 ? '十分減衰しています。ヨーを理由にフィルターを重くしない。' : '減衰が浅めです。テール側の機械系（ブレードのバランスなど）も含めて確認する。' });
+      findings.push({ title: `ヨーでいちばん大きな山： ${top.f.toFixed(0)} Hz（${kind}）`, body: `生値 ${top.rawDb.toFixed(0)} dB → フィルター後 ${top.adcDb.toFixed(0)} dB（減衰 ${top.attDb.toFixed(0)} dB）。`, action: top.attDb >= 25 ? '十分減衰しています。ヨーを理由にフィルターを重くしない。' : '減衰が浅めです。テール側の機械系（ブレードのバランスなど）も含めて確認する。', unverified: tailInfo.state !== 'verified' });
     }
   }
   if (!gate.bad) findings.push({ title: '設定変更の手順（共通）', body: '変更は一度に1つだけ。他は一切触らず、同じバンク・同じ飛ばし方でもう1本ログを取り、このグラフで変更前後を比べます。', action: '候補が複数あっても、試すのは一番上の1つだけ。' });
@@ -7657,18 +7773,18 @@ function analyze(data, opts) {
       else checklist.push({ st: 'ok', title: 'RPMノッチ：中心と肩の残差は小さめです', text: `ロール 1×/2× の中心の残差は平均 ${f1v(cR)} dB、肩は ${f1v(sR)} dB。この領域でフィルターを重くする理由は見当たりません。` });
     }
     if (!tailRatio && !motorRatio) {
-      checklist.push({ st: 'info', title: 'テール／モーターの切り分け', text: 'ギア比が未入力のため、テールとモーターのノッチ分はオレンジ（残差）の内数です。比を入れると、その分が緑（理論）に分かれて残差の読みが正確になります。' });
+      checklist.push({ st: 'info', title: 'テール／モーターの切り分け', text: 'ギア比が決まっていない（手入力・保存値・推定のいずれも無い）ため、テールとモーターのノッチ分はオレンジ（残差）の内数です。比が決まると、その分が緑（理論）に分かれて残差の読みが正確になります。' });
     } else {
-      if (tailRatio) checklist.push(tailInfo.verified ? { st: 'ok', title: 'テールノッチの切り分け', text: '照合済み。テール分は緑（理論）に入っています。' } : tailContra ? { st: 'warn', title: 'テールノッチの切り分け', text: '入力比がこのフライトの実測候補と食い違うため、テール分は残差の内数のままです。' } : { st: 'info', title: 'テールノッチの切り分け', text: 'このフライトでは確認できなかったため、テール分は残差の内数のままです（比の誤りを意味しません）。' });
-      if (motorRatio) checklist.push(motorInfo.verified ? { st: 'ok', title: 'モーターノッチの切り分け', text: '照合済み（ピーク＋ノッチの刻み）。モーター分は緑（理論）に入っています。' } : motorContra ? { st: 'warn', title: 'モーターノッチの切り分け', text: '入力比がこのフライトの実測候補と食い違うため、モーター分は残差の内数のままです。' } : { st: 'info', title: 'モーターノッチの切り分け', text: 'このフライトでは確認できなかったため、モーター分は残差の内数のままです（比の誤りを意味しません）。' });
-      if (!tailRatio || !motorRatio) checklist.push({ st: 'info', title: '未入力側のノッチ分', text: '入力していない側のノッチ分はオレンジ（残差）の内数のままです。' });
+      if (tailRatio) checklist.push(tailInfo.verified ? { st: 'ok', title: 'テールノッチの切り分け', text: '照合済み。テール分は緑（理論）に入っています。' } : tailContra ? { st: 'warn', title: 'テールノッチの切り分け', text: '入力比がこのフライトの実測候補と食い違うため、テール分は「推定・未検証」として理論に含めています。' } : { st: 'info', title: 'テールノッチの切り分け', text: 'このフライトでは確認できなかったため、テール分は「推定・未検証」として理論に含めています（比の誤りを意味しません）。' });
+      if (motorRatio) checklist.push(motorInfo.verified ? { st: 'ok', title: 'モーターノッチの切り分け', text: '照合済み（ピーク＋ノッチの刻み）。モーター分は緑（理論）に入っています。' } : motorContra ? { st: 'warn', title: 'モーターノッチの切り分け', text: '入力比がこのフライトの実測候補と食い違うため、モーター分は「推定・未検証」として理論に含めています。' } : { st: 'info', title: 'モーターノッチの切り分け', text: 'このフライトでは確認できなかったため、モーター分は「推定・未検証」として理論に含めています（比の誤りを意味しません）。' });
+      if (!tailRatio || !motorRatio) checklist.push({ st: 'info', title: '比が決まっていない側のノッチ分', text: '比が決まっていない側のノッチ分はオレンジ（残差）の内数のままです。' });
     }
     if (st.notchHz.some(v => v > 0)) {
       checklist.push({ st: 'info', title: '静的ノッチ', text: `ON（${st.notchHz.filter(v => v > 0).join(', ')} Hz）。回転数に追従しない固定の山専用です。山が回転数について動くなら RPM ノッチ側の担当です。` });
     } else {
       const harm = [1, 2, 3, 4, 5, 6].map(h => h * rotorHz);
-      if (tailInfo && tailInfo.verified) { harm.push(tailInfo.predHz, tailInfo.predHz * 2); }
-      if (motorInfo && motorInfo.verified) harm.push(motorInfo.predHz);
+      if (tailRatio) { harm.push(rotorHz * tailRatio, rotorHz * tailRatio * 2); }
+      if (motorRatio) harm.push(rotorHz * motorRatio);
       const stray = roll.peaks.find(pk => pk.f > 60 && harm.every(h => Math.abs(pk.f / h - 1) > 0.05));
       if (stray) checklist.push({ st: 'warn', title: '静的ノッチは OFF、ただし固定周波数の山の候補があります', text: `約 ${stray.f.toFixed(0)} Hz の山はメイン／テール／モーターの倍音と合いません。この山がフライトやバンクによらず同じ周波数に出るなら静的ノッチの候補です（1本のログでは回転数に追従するか判断できないため、断定はしません）。` });
       else checklist.push({ st: 'ok', title: '静的ノッチは OFF', text: '回転数に追従しない目立った固定周波数の山は見当たらないため、現状で問題ありません。' });
@@ -7678,7 +7794,7 @@ function analyze(data, opts) {
   for (const bItem of benchItems) checklist.push(bItem);
 
   // ---------- proposals (spec: goals/rf-blackbox-filter-view/files/filter-view-proposal-engine-spec.md) ----------
-  const proposals = { composition: null, caution: null, items: [], none: false };
+  const proposals = { composition: null, caution: null, items: [], none: false, gearUnverified: { tail: !!(tailRatio && tailInfo && tailInfo.state !== 'verified'), motor: !!(motorRatio && motorInfo && motorInfo.state !== 'verified') } };
   const LINE_OK = 0.25;   // deg/s per line: at or below this, do not filter more (DPFlight reference value, provisional)
   const FLOOR_HIGH = 1.5; // deg/s, 200-500 Hz noise floor counted as "high" (provisional, to be calibrated on real logs)
   const LPF_STEP = 20;    // Hz, one LPF proposal step
@@ -7812,8 +7928,8 @@ function analyze(data, opts) {
     // --- static notch for a fixed-frequency stray peak ---
     if (!st.notchHz.some(v => v > 0)) {
       const harmF = [1, 2, 3, 4, 5, 6].map(h => h * rotorHz);
-      if (tailInfo && tailInfo.verified) harmF.push(tailInfo.predHz, tailInfo.predHz * 2);
-      if (motorInfo && motorInfo.verified) harmF.push(motorInfo.predHz);
+      if (tailRatio) harmF.push(rotorHz * tailRatio, rotorHz * tailRatio * 2);
+      if (motorRatio) harmF.push(rotorHz * motorRatio);
       const stray = roll.peaks.find(pk => pk.f > 60 && harmF.every(h => Math.abs(pk.f / h - 1) > 0.05));
       if (stray) {
         const rS = bandRms(F, roll.psdA, stray.f - 2, stray.f + 2);
@@ -7859,14 +7975,61 @@ const f0 = (v) => (v === null || v === undefined || v !== v) ? '—' : Math.roun
 const f1 = (v) => (v === null || v === undefined || v !== v) ? '—' : (+v).toFixed(1);
 let bblCtx = null;
 let lastData = null, lastName = '';
-let curLogIdx = -1, adopted = {}, lastResult = null;
+let curLogIdx = -1, lastResult = null;
+// Gear-ratio sources, per side, in priority order: manual field >
+// per-craft saved value > close-call pick (this flight) > pair estimate
+// (auto-applied). picks[logIdx] = { tail, motor } holds the runner-up
+// pair's ratios when the user picks candidate B for that flight.
+let picks = {};
+let fieldsCraft = null; // the craft the current input-field values belong to
+const GEAR_STORE_KEY = 'fvGearSaveV1';
+function loadGearStore() { try { return JSON.parse(localStorage.getItem(GEAR_STORE_KEY) || '{}') || {}; } catch (e) { return {}; } }
+function saveGearStore(s) { try { localStorage.setItem(GEAR_STORE_KEY, JSON.stringify(s)); } catch (e) { /* storage unavailable: values simply do not persist */ } }
+function craftOf(data) { return (data && data.header && data.header['Craft name']) || ''; }
 function parseGear(id) { const raw = String(($el(id) || {}).value || '').trim(); if (!raw) return null;
   if (raw.indexOf('/') >= 0) { const pr = raw.split('/'); const a = Number(pr[0]), b = Number(pr[1]); return (isFinite(a) && isFinite(b) && b > 0 && a / b > 1) ? a / b : null; }
   const v = parseFloat(raw); return isFinite(v) && v > 1 ? v : null; }
 function curTail() { return parseGear('tail-ratio'); }
 function curMotor() { return parseGear('motor-ratio'); }
-function effRatios() { const ad = adopted[curLogIdx] || {}; return { tailRatio: curTail() !== null ? curTail() : (ad.tail != null ? ad.tail : null), motorRatio: curMotor() !== null ? curMotor() : (ad.motor != null ? ad.motor : null) }; }
-function analyzeNow(data) { return RFFV.analyze(data, effRatios()); }
+// Persist the current field values under the given craft (both sides
+// together; an emptied side is removed from the saved entry).
+function persistFieldsToStore(craft) {
+  if (!craft) return;
+  const store = loadGearStore();
+  const ent = Object.assign({}, store[craft] || {});
+  const t = curTail(), m = curMotor();
+  if (t !== null) ent.tail = t; else delete ent.tail;
+  if (m !== null) ent.motor = m; else delete ent.motor;
+  store[craft] = ent; saveGearStore(store);
+}
+// Fill the input fields from the craft's saved entry (or clear them).
+function applySavedToFields(craft) {
+  const ent = (loadGearStore()[craft] || {});
+  $el('tail-ratio').value = ent.tail != null ? String(ent.tail) : '';
+  $el('motor-ratio').value = ent.motor != null ? String(ent.motor) : '';
+  fieldsCraft = craft;
+}
+function analyzeNow(data) {
+  const craft = craftOf(data);
+  const saved = (loadGearStore()[craft] || {});
+  const pick = picks[curLogIdx] || null;
+  const src = { tail: null, motor: null }, val = { tail: null, motor: null }, fromEst = { tail: false, motor: false };
+  const man = { tail: curTail(), motor: curMotor() };
+  for (const k of ['tail', 'motor']) {
+    if (man[k] !== null) { src[k] = 'manual'; val[k] = man[k]; }
+    else if (saved[k] != null) { src[k] = 'saved'; val[k] = saved[k]; }
+    else if (pick && pick[k] !== undefined) { src[k] = 'pick'; val[k] = pick[k]; }
+  }
+  let r = RFFV.analyze(data, { tailRatio: val.tail, motorRatio: val.motor, gearFromEstimate: { tail: src.tail === 'pick', motor: src.motor === 'pick' } });
+  // Second pass: sides still unresolved take the pair estimate (the pick,
+  // when present, IS the estimate assignment and was applied above).
+  const est = r.estimates || {};
+  let need2 = false;
+  for (const k of ['tail', 'motor']) if (src[k] === null && est[k]) { src[k] = pick ? 'pick' : 'estimate'; val[k] = est[k].ratio; fromEst[k] = true; need2 = true; }
+  if (need2) r = RFFV.analyze(data, { tailRatio: val.tail, motorRatio: val.motor, gearFromEstimate: fromEst });
+  r._gear = { craft, src, val };
+  return r;
+}
 
 function parseCsvText(text) {
   const lines = text.split('\n'); const header = {}; let di = -1;
@@ -7912,7 +8075,8 @@ function drawPSD(cv, A, rotorHz) {
   for (let f = 100; f <= 500; f += 100) { ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(f + '', X(f) - 8, pt + ih + 18); }
   // harmonic lines
   ctx.strokeStyle = COL.harm; ctx.fillStyle = COL.harm; ctx.setLineDash([5, 4]);
-  for (let k = 1; k <= 6; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + '×', X(f) + 3, pt + 26); } } if (A.motorHz) { ctx.strokeStyle = COL.motor; ctx.fillStyle = COL.motor; ctx.beginPath(); ctx.moveTo(X(A.motorHz), pt); ctx.lineTo(X(A.motorHz), pt + ih); ctx.stroke(); ctx.fillText('M1×', X(A.motorHz) + 3, pt + 40); }
+  for (let k = 1; k <= 6; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; if (A.tailUnv) ctx.setLineDash([2, 3]); for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + '×' + (A.tailUnv && k === 1 ? '（推定・未検証）' : ''), X(f) + 3, pt + 26); } if (A.tailUnv) ctx.setLineDash([5, 4]); } if (A.motorHz) { ctx.strokeStyle = COL.motor; ctx.fillStyle = COL.motor; if (A.motorUnv) ctx.setLineDash([2, 3]); ctx.beginPath(); ctx.moveTo(X(A.motorHz), pt); ctx.lineTo(X(A.motorHz), pt + ih); ctx.stroke(); ctx.fillText('M1×' + (A.motorUnv ? '（推定・未検証）' : ''), X(A.motorHz) + 3, pt + 40); if (A.motorUnv) ctx.setLineDash([5, 4]); }
+  if (A.altTailHz || A.altMotorHz) { ctx.setLineDash([1, 3]); if (A.altTailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; ctx.beginPath(); ctx.moveTo(X(A.altTailHz), pt); ctx.lineTo(X(A.altTailHz), pt + ih); ctx.stroke(); ctx.fillText('候補B T1×', X(A.altTailHz) + 3, pt + 54); } if (A.altMotorHz) { ctx.strokeStyle = COL.motor; ctx.fillStyle = COL.motor; ctx.beginPath(); ctx.moveTo(X(A.altMotorHz), pt); ctx.lineTo(X(A.altMotorHz), pt + ih); ctx.stroke(); ctx.fillText('候補B M1×', X(A.altMotorHz) + 3, pt + 68); } }
   ctx.setLineDash([]);
   const line = (ys, col) => { ctx.strokeStyle = col; ctx.lineWidth = 1.4; ctx.beginPath(); for (let i = 0; i < A.freqs.length; i++) { const x = X(A.freqs[i]), y = Y(ys[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); } ctx.stroke(); ctx.lineWidth = 1; };
   line(A.psdR, COL.raw); line(A.psdA, COL.adc);
@@ -7941,7 +8105,8 @@ function drawStack(cv, A, rotorHz) {
   for (let i = 0; i < A.freqs.length; i++) { const x = X(A.freqs[i]), y = Y(A.empAtt[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
   ctx.stroke(); ctx.lineWidth = 1;
   ctx.strokeStyle = COL.harm; ctx.fillStyle = COL.harm; ctx.setLineDash([5, 4]);
-  for (let k = 1; k <= 6; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + '×', X(f) + 3, pt + 26); } } if (A.motorHz) { ctx.strokeStyle = COL.motor; ctx.fillStyle = COL.motor; ctx.beginPath(); ctx.moveTo(X(A.motorHz), pt); ctx.lineTo(X(A.motorHz), pt + ih); ctx.stroke(); ctx.fillText('M1×', X(A.motorHz) + 3, pt + 40); }
+  for (let k = 1; k <= 6; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; if (A.tailUnv) ctx.setLineDash([2, 3]); for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + '×' + (A.tailUnv && k === 1 ? '（推定・未検証）' : ''), X(f) + 3, pt + 26); } if (A.tailUnv) ctx.setLineDash([5, 4]); } if (A.motorHz) { ctx.strokeStyle = COL.motor; ctx.fillStyle = COL.motor; if (A.motorUnv) ctx.setLineDash([2, 3]); ctx.beginPath(); ctx.moveTo(X(A.motorHz), pt); ctx.lineTo(X(A.motorHz), pt + ih); ctx.stroke(); ctx.fillText('M1×' + (A.motorUnv ? '（推定・未検証）' : ''), X(A.motorHz) + 3, pt + 40); if (A.motorUnv) ctx.setLineDash([5, 4]); }
+  if (A.altTailHz || A.altMotorHz) { ctx.setLineDash([1, 3]); if (A.altTailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; ctx.beginPath(); ctx.moveTo(X(A.altTailHz), pt); ctx.lineTo(X(A.altTailHz), pt + ih); ctx.stroke(); ctx.fillText('候補B T1×', X(A.altTailHz) + 3, pt + 54); } if (A.altMotorHz) { ctx.strokeStyle = COL.motor; ctx.fillStyle = COL.motor; ctx.beginPath(); ctx.moveTo(X(A.altMotorHz), pt); ctx.lineTo(X(A.altMotorHz), pt + ih); ctx.stroke(); ctx.fillText('候補B M1×', X(A.altMotorHz) + 3, pt + 68); } }
   ctx.setLineDash([]);
   const items = [[COL.lpf, 'LPF（理論）'], [COL.rpm, ('RPMノッチ・メイン' + (A.hasTail ? '＋テール' : '') + (A.motorHz ? '＋モーター' : '') + '（理論）')], [COL.stat, '静的ノッチ（理論）'], [COL.resid, 'ダイナミック＋その他（残差・推定）'], ['#111827', '実測の総減衰']];
   let ly = pt + ih - items.length * 16 - 4;
@@ -7964,7 +8129,7 @@ function render(r, fileName) {
   }
   html += `<h3>コメント（実測からの所見と次の一手）</h3>`;
   r.findings.forEach((fd, i) => {
-    html += `<div class="finding${fd.warn ? ' warn' : ''}"><p><span class="badge b-fact">${i + 1}</span><strong>${esc(fd.title)}</strong></p><p>${esc(fd.body)}</p>${fd.action ? `<p class="action">→ 次の一手：${esc(fd.action)}</p>` : ''}</div>`;
+    html += `<div class="finding${fd.warn ? ' warn' : ''}"><p><span class="badge b-fact">${i + 1}</span><strong>${esc(fd.title)}</strong>${fd.unverified ? ' <span class="badge" style="background:#475569;color:#fff">推定・未検証</span>' : ''}</p><p>${esc(fd.body)}</p>${fd.action ? `<p class="action">→ 次の一手：${esc(fd.action)}</p>` : ''}</div>`;
   });
   if (r.proposals) {
     const P = r.proposals;
@@ -7976,6 +8141,7 @@ function render(r, fileName) {
       html += `<div class="finding"><p><span class="badge b-fact">${it.prio}</span><strong>${esc(it.title)}</strong>${it.cert ? ' <span class="badge" style="background:#475569;color:#fff">推定</span>' : ''}</p><p class="action">→ 変更：${esc(it.change)}</p><p>根拠：${esc(it.basis)}</p><p>予測：${esc(it.predict)}</p>${(it.notes || []).map(nt => `<p>注意：${esc(nt)}</p>`).join('')}</div>`;
     });
     if (P.items.length) html += '<p class="muted">試し方: 提案は全部出していますが、フライトテストは優先順位の上から1つずつ。他は触らず、同じバンク・同じ飛ばし方で再ログを取り、変更前後を比べてください。</p>';
+    if (P.gearUnverified && (P.gearUnverified.tail || P.gearUnverified.motor)) html += '<p class="muted">注： ' + [P.gearUnverified.tail ? 'テール比' : null, P.gearUnverified.motor ? 'モーター比' : null].filter(Boolean).join('・') + 'は未検証の推定値を使っています（グラフでは破線）。その比に依存する提案は、比が正しい前提の参考として読んでください。</p>';
   }
   if (r.checklist && r.checklist.length) {
     const chip = { ok: ['OK', '#15803d'], warn: ['注意', '#b91c1c'], info: ['参考', '#475569'], bench: ['実機で確認', '#0e7490'] };
@@ -7985,8 +8151,12 @@ function render(r, fileName) {
   const s = r.settings;
   html += `<h3>前提と読み方</h3>
   <div class="verdict v-na"><p>フィルター設定（ヘッダー申告）: LPF1 ${f0(s.lpf1Hz)} Hz（タイプ ${f0(s.lpf1Type)}）／ LPF2 ${f0(s.lpf2Hz)} Hz（タイプ ${f0(s.lpf2Type)}）／ 静的ノッチ ${esc(JSON.stringify(s.notchHz))} Hz ／ ダイナミックノッチ ${f0(s.dynCount)} 個・Q ${f1(s.dynQ / 10)}・${f0(s.dynMin)}〜${f0(s.dynMax)} Hz ／ RPMプリセット ${f0(s.rpmPreset)}・最小 ${f0(s.rpmMinHz)} Hz</p>
-  <p>青とオレンジ（上段）の差が、下段の黒線（実測の総減衰）です。内訳のうち LPF・RPMメイン側・静的ノッチは理論計算、その他（ダイナミックノッチ、テール／モーター側RPMノッチ、モデル誤差）は残差として推定しています。テール／モーター側はギア比がヘッダーに無いため、比を入力して実測ピークと一致した分だけ理論に含めます（未入力・不一致の分は残差側に残ります）。理論寄与は実測総量で上限を切っています（瞬時値のノッチ中心は -60 dB 以下まで落ちますが、区間平均の実測ではそこまで見えません）。フィルター動作レートは 4000 Hz と仮定しています（500 Hz 以下の大きさにはほぼ影響しません）。テールギア比を入力した場合は、その比が実測ピークと一致したときに限り、テール側 RPM ノッチも理論（緑）に含め、ヨーのグラフも表示します。モーター比も同様に、一致したときに限りモーター側 RPM ノッチを理論に含めます。</p></div>`;
-  lastResult = r; renderEstCard(r);
+  <p>青とオレンジ（上段）の差が、下段の黒線（実測の総減衰）です。内訳のうち LPF・RPMメイン側・静的ノッチは理論計算、その他（ダイナミックノッチ、モデル誤差）は残差として推定しています。テール／モーター側の RPM ノッチは、ギア比がヘッダーに無いため、手入力・保存値・推定のいずれかで比が使われている分を理論に含めます。実測で裏付けが取れていない比については、理論線を破線で描き「推定・未検証」と表示します（解析自体は止めません）。理論寄与は実測総量で上限を切っています（瞬時値のノッチ中心は -60 dB 以下まで落ちますが、区間平均の実測ではそこまで見えません）。フィルター動作レートは 4000 Hz と仮定しています（500 Hz 以下の大きさにはほぼ影響しません）。テール比が使われている場合はヨーのグラフも表示します。</p></div>`;
+  lastResult = r;
+  // Close-call runner-up pair: dotted candidate-B markers on every chart.
+  { const pr = (r.estimates && r.estimates.pair) || {}; const showAlt = pr.close && pr.second && !(r.segment.gate && r.segment.gate.bad);
+    for (const A of r.axes) { A.altTailHz = showAlt && pr.second.tail ? pr.second.tail.peakF : null; A.altMotorHz = showAlt && pr.second.motor ? pr.second.motor.peakF : null; } }
+  renderEstCard(r);
   $el('report').innerHTML = html;
   $el('report-wrap').style.display = '';
   for (const A of r.axes) { drawPSD($el('psd-' + A.name), A, r.segment.rotorHz); drawStack($el('att-' + A.name), A, r.segment.rotorHz); }
@@ -7996,32 +8166,77 @@ function render(r, fileName) {
 function renderEstCard(r) {
   const card = $el('est-card'); if (!card) return;
   const est = r.estimates || { tail: null, motor: null };
-  const ad = adopted[curLogIdx] || {};
-  const g = r.segment && r.segment.gate;
-  const row = (kind, label, e, manual, basis) => {
-    if (manual !== null && manual !== undefined) {
-      let h = `<p><strong>${label}</strong>： 手入力 ${manual.toFixed(2)} を使用中（フライトを変えても保持されます）`;
-      if (e && Math.abs(manual / e.ratio - 1) > 0.02) h += `<br><span style="color:#b91c1c">このフライトの実測からは ≈${e.ratio.toFixed(2)} と推定されます（${(Math.abs(manual / e.ratio - 1) * 100).toFixed(0)}% のずれ）。入力か FC のギア設定を確認してください。</span>`;
-      return h + '</p>';
-    }
-    if (ad[kind] != null) return `<p><strong>${label}</strong>： 推定候補 ≈${ad[kind].toFixed(2)} を採用中（このフライト限り） <button data-unadopt="${kind}">やめる</button></p>`;
-    if (e) return `<p><strong>${label}</strong>： 推定候補 ≈${e.ratio.toFixed(2)}（${basis}） <button data-adopt="${kind}">この候補を使う</button></p>`;
+  const pair = est.pair || null;
+  const G = r._gear || { craft: '', src: { tail: null, motor: null }, val: { tail: null, motor: null } };
+  const gate = r.segment && r.segment.gate;
+  const gateBad = !!(gate && gate.bad);
+  const pick = picks[curLogIdx] || null;
+  const fmtPair = (p) => 'テール ' + (p.tail ? '≈' + p.tail.ratio.toFixed(2) : 'なし') + ' ／ モーター ' + (p.motor ? '≈' + p.motor.ratio.toFixed(2) : 'なし');
+  // Neutral confidence label only — never an instruction to check settings.
+  const stateNote = (kind) => {
+    const e = est[kind], v = G.val[kind];
+    if (!e || v == null) return '';
+    if (Math.abs(v / e.ratio - 1) > 0.02) return `<br><span style="color:#b45309">このフライトの推定 ≈${e.ratio.toFixed(2)} とは ${(Math.abs(v / e.ratio - 1) * 100).toFixed(0)}% 食い違います（推定は候補のひとつとして表示しています）。</span>`;
+    return '<br><span class="muted">このフライトの推定とも一致しています。</span>';
+  };
+  const row = (kind, label) => {
+    const s = G.src[kind], v = G.val[kind];
+    if (s === 'manual') return `<p><strong>${label}</strong>： 手入力 ${v.toFixed(2)} を使用中（機体「${esc(G.craft)}」に保存済み）${stateNote(kind)}</p>`;
+    if (s === 'saved') return `<p><strong>${label}</strong>： 保存済みの値 ${v.toFixed(2)}（機体「${esc(G.craft)}」）を使用中${stateNote(kind)}</p>`;
+    if (s === 'pick') return v != null ? `<p><strong>${label}</strong>： 候補B ≈${v.toFixed(2)} を使用中（このフライト限り・推定）</p>` : `<p><strong>${label}</strong>： 候補B では「なし」（このフライト限り）</p>`;
+    if (s === 'estimate') return `<p><strong>${label}</strong>： 推定 ≈${v.toFixed(2)} を使用中（未検証の推定です。グラフでは破線で表示します）</p>`;
     return `<p><strong>${label}</strong>： このフライトからは推定できませんでした（手入力できます）</p>`;
   };
-  let h = '<p><strong>ギア比の推定候補（このフライトの実測から）</strong></p>';
-  h += row('tail', 'テール比', est.tail, curTail(), est.tail ? `${est.tail.peakF.toFixed(1)} Hz のライン＋2×の裏付け` : '');
-  h += row('motor', 'モーター比', est.motor, curMotor(), est.motor ? `${est.motor.peakF.toFixed(1)} Hz のライン＋ノッチの刻み` : '');
-  if (g && g.bad) h += '<p class="muted">このフライトは判定対象外のため、候補は参考値です。</p>';
+  let h = '<p><strong>ギア比（テール／モーター）</strong></p>';
+  if (gateBad) {
+    // Unsuitable flight: estimates are reference-only. No warnings, no
+    // update prompts, nothing derived from them is presented as a finding.
+    h += '<p class="muted">このフライトは判定対象外のため、推定候補は参考値です（警告や更新の提案には使いません）。</p>';
+    h += `<p><strong>テール比</strong>： ${est.tail ? '推定候補 ≈' + est.tail.ratio.toFixed(2) + '（参考）' : '推定できませんでした'}</p>`;
+    h += `<p><strong>モーター比</strong>： ${est.motor ? '推定候補 ≈' + est.motor.ratio.toFixed(2) + '（参考）' : '推定できませんでした'}</p>`;
+    card.innerHTML = h; return;
+  }
+  h += row('tail', 'テール比');
+  h += row('motor', 'モーター比');
+  if (pair && pair.close && pair.second && (G.src.tail === 'estimate' || G.src.motor === 'estimate' || pick)) {
+    if (pick) h += `<p>候補が接戦でした。候補B（${esc(fmtPair(pair.second))}）を使用中です。 <button data-unpick="1">候補A（${esc(fmtPair(pair.best))}）に戻す</button></p>`;
+    else h += `<p>候補が接戦です。候補A（${esc(fmtPair(pair.best))}）を使用中。 <button data-pickb="1">候補B（${esc(fmtPair(pair.second))}）を使う</button></p>`;
+  }
+  // Stale-value flow: a confident estimate on a VALID flight contradicting
+  // a saved/manual value by >2% prompts a one-tap update; dismissing
+  // snoozes re-asking for that same estimated value.
+  const ent = (loadGearStore()[G.craft] || {});
+  const snooze = ent.snooze || {};
+  if (gate && gate.flightValid && pair && !pair.close) {
+    for (const k of ['tail', 'motor']) {
+      const e = est[k]; if (!e) continue;
+      if (G.src[k] !== 'manual' && G.src[k] !== 'saved') continue;
+      const v = G.val[k]; if (v == null) continue;
+      if (Math.abs(v / e.ratio - 1) <= 0.02) continue;
+      if (snooze[k] === +e.ratio.toFixed(2)) continue;
+      h += `<p style="color:#b45309"><strong>ギア比が変わりましたか？</strong> ${k === 'tail' ? 'テール比' : 'モーター比'}の推定 ≈${e.ratio.toFixed(2)} が、現在の値 ${v.toFixed(2)} と ${(Math.abs(v / e.ratio - 1) * 100).toFixed(0)}% 食い違います。 <button data-adopt-est="${k}">推定値に更新する</button> <button data-dismiss-est="${k}">今のままにする</button></p>`;
+    }
+  }
   card.innerHTML = h;
-  card.querySelectorAll('button[data-adopt]').forEach(b => b.addEventListener('click', () => { const k = b.dataset.adopt; if (lastResult && lastResult.estimates && lastResult.estimates[k]) { adopted[curLogIdx] = Object.assign({}, adopted[curLogIdx], { [k]: lastResult.estimates[k].ratio }); reRun(); } }));
-  card.querySelectorAll('button[data-unadopt]').forEach(b => b.addEventListener('click', () => { const k = b.dataset.unadopt; if (adopted[curLogIdx]) { const c = Object.assign({}, adopted[curLogIdx]); delete c[k]; adopted[curLogIdx] = c; } reRun(); }));
+  card.querySelectorAll('button[data-pickb]').forEach(b => b.addEventListener('click', () => { if (lastResult && lastResult.estimates && lastResult.estimates.pair && lastResult.estimates.pair.second) { const s2 = lastResult.estimates.pair.second; picks[curLogIdx] = { tail: s2.tail ? s2.tail.ratio : null, motor: s2.motor ? s2.motor.ratio : null }; reRun(); } }));
+  card.querySelectorAll('button[data-unpick]').forEach(b => b.addEventListener('click', () => { delete picks[curLogIdx]; reRun(); }));
+  card.querySelectorAll('button[data-adopt-est]').forEach(b => b.addEventListener('click', () => { const k = b.dataset.adoptEst; const e = lastResult && lastResult.estimates && lastResult.estimates[k]; if (!e) return; $el(k + '-ratio').value = e.ratio.toFixed(2); persistFieldsToStore(craftOf(lastData)); reRun(); }));
+  card.querySelectorAll('button[data-dismiss-est]').forEach(b => b.addEventListener('click', () => { const k = b.dataset.dismissEst; const e = lastResult && lastResult.estimates && lastResult.estimates[k]; const craft = craftOf(lastData); if (!e || !craft) return; const st = loadGearStore(); const en = Object.assign({}, st[craft] || {}); en.snooze = Object.assign({}, en.snooze || {}, { [k]: +e.ratio.toFixed(2) }); st[craft] = en; saveGearStore(st); renderEstCard(lastResult); }));
+}
+
+// Once a craft is known: values typed before loading are saved under
+// that craft; when the craft changes, the fields follow the saved entry.
+function syncGearFields(craft) {
+  if (!craft) return;
+  if (fieldsCraft === null && (curTail() !== null || curMotor() !== null)) { persistFieldsToStore(craft); fieldsCraft = craft; }
+  else if (craft !== fieldsCraft) applySavedToFields(craft);
 }
 
 async function handle(file) {
   const status = $el('status');
   try {
     status.textContent = '読み込み中…';
-    adopted = {}; curLogIdx = -1;
+    picks = {}; curLogIdx = -1;
     const buf = await file.arrayBuffer();
     let data;
     if (/\.csv$/i.test(file.name)) {
@@ -8030,6 +8245,7 @@ async function handle(file) {
       bblCtx = RFDecode.openBbl(buf);
       const logs = bblCtx.logs.filter(l => !l.error);
       if (!logs.length) throw new Error('読めるログがありません: ' + (bblCtx.logs[0] && bblCtx.logs[0].error || ''));
+      syncGearFields(logs[0].craft || '');
       const pick = $el('log-picker');
       pick.innerHTML = logs.length > 1 ? 'ログ: ' + logs.map(l => `<button data-log="${l.log}">#${l.log + 1} ${esc(l.craft || '')} ${f0(l.durationS)}秒</button>`).join(' ') : '';
       pick.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
@@ -8047,11 +8263,13 @@ async function handle(file) {
       if (!chosenRes) throw new Error('読めるログがありません');
       pick.querySelectorAll('button').forEach(x => x.classList.toggle('sel', +x.dataset.log === curLogIdx));
       lastData = data; lastName = file.name;
-      render(chosenRes, file.name);
+      syncGearFields(craftOf(data));
+      render(analyzeNow(data), file.name);
       status.textContent = '';
       return;
     }
     lastData = data; lastName = file.name;
+    syncGearFields(craftOf(data));
     render(analyzeNow(data), file.name);
     status.textContent = '';
   } catch (e) { $el('report-wrap').style.display = 'none'; status.textContent = '解析できませんでした: ' + e.message; }
@@ -8066,8 +8284,9 @@ drop.addEventListener('drop', (e) => { const f = e.dataTransfer.files[0]; if (f)
 $el('print').addEventListener('click', () => window.print());
 let tailTimer = null;
 const reRun = () => { if (lastData) { try { render(analyzeNow(lastData), lastName); $el('status').textContent = ''; } catch (e) { $el('report-wrap').style.display = 'none'; $el('status').textContent = '解析できませんでした: ' + e.message; } } };
-$el('tail-ratio').addEventListener('change', reRun);
-$el('motor-ratio').addEventListener('change', reRun);
+const onGearChange = () => { if (lastData) { persistFieldsToStore(craftOf(lastData)); fieldsCraft = craftOf(lastData); } reRun(); };
+$el('tail-ratio').addEventListener('change', onGearChange);
+$el('motor-ratio').addEventListener('change', onGearChange);
 $el('tail-ratio').addEventListener('input', () => { clearTimeout(tailTimer); tailTimer = setTimeout(reRun, 350); });
 $el('motor-ratio').addEventListener('input', () => { clearTimeout(tailTimer); tailTimer = setTimeout(reRun, 350); });
 })();
