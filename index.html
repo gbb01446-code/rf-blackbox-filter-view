@@ -67,7 +67,7 @@
 
 <footer>
   <p>読み方： <span class="badge b-fact">確実</span> 実測した事実 ／ <span class="badge b-maybe">可能性</span> ログからの解釈（要テストフライトで確認）。推奨は一度に1つだけ変更し、変更前後のログで比べるのが前提です。このツールは「自分のログで何が起きているか分かるまで」の入口版で、フライトの狙いや体感までは判断しません。</p>
-  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.7</p>
+  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.7.1</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7497,13 +7497,14 @@ function analyze(data, opts) {
       const r = g.f / anchorHz; if (r < 3.2 || r > 6.2) continue;
       const mainCo = isMainA(g.f, 0.015);
       if (mainCo && !(r >= 3.8 && r <= 4.25)) continue; // main-coincident, except a possible true-4.0 tail overlapping main 4x
-      let s = g.lineDb + carveBonus(g.f, 0);
+      const cbT = carveBonus(g.f, 0);
+      let s = g.lineDb + cbT;
       const y2 = yawPeakDbNear(2 * g.f);
       if (y2 !== null) s += Math.max(-4, Math.min(6, 0.25 * (y2 - yawMed))); else s -= 8; // yaw 2x corroboration (spec: same axis)
       if (poolDbAt) s += Math.max(-4, Math.min(6, 0.25 * (poolDbAt(2 * g.f) - poolMedDb))); // a real tail line usually also shows a 2x line somewhere in the pooled spectrum
       s -= priorPen(r, 3.5, 5.5);
       if (mainCo) s -= 2;
-      tailCands.push({ g, ratio: r, score: s });
+      tailCands.push({ g, ratio: r, score: s, carve: cbT > 0 });
     }
     tailCands.sort((a, b) => b.score - a.score);
     const motorScore = (g, tailF) => {
@@ -7532,10 +7533,11 @@ function analyze(data, opts) {
       if (!t && !m) continue;
       if (t && m && (Math.abs(m.g.f / t.g.f - 1) < 0.07 || Math.abs(m.g.f / (2 * t.g.f) - 1) < 0.035)) continue; // same line may not serve both; the tail line's own shoulder (to +7%) and its 2x neighbourhood (3.5%) cannot be the motor either — the 2x window stays narrow because a real motor can sit ~4% below tail 2x (RS5Ultra: motor 223 Hz vs tail-2x 233 Hz)
       const mScore = m ? motorScore(m.g, t ? t.g.f : 0) : 0;
-      pairList.push({ t, m, mScore, score: (t ? t.score : 0) + mScore + (m ? 0.02 * m.g.lineDb : 0) }); // 0.02 x lineDb: tie-break nudge only (see motorScore comment)
+      const mCarve = m ? carveBonus(m.g.f, t ? t.g.f : 0) : 0;
+      pairList.push({ t, m, mScore, mCarve, score: (t ? t.score : 0) + mScore + (m ? 0.02 * m.g.lineDb : 0) }); // 0.02 x lineDb: tie-break nudge only (see motorScore comment)
     }
     pairList.sort((a, b) => b.score - a.score);
-    const pubPair = (p) => ({ tail: p.t ? { ratio: p.t.ratio, peakF: p.t.g.f, score: p.t.score } : null, motor: p.m ? { ratio: p.m.ratio, peakF: p.m.g.f, score: p.mScore } : null, score: p.score });
+    const pubPair = (p) => ({ tail: p.t ? { ratio: p.t.ratio, peakF: p.t.g.f, score: p.t.score, carve: !!p.t.carve } : null, motor: p.m ? { ratio: p.m.ratio, peakF: p.m.g.f, score: p.mScore, carve: p.mCarve > 0 } : null, score: p.score });
     if (pairList.length && pairList[0].score > 0) {
       const best = pairList[0];
       // The runner-up only counts as a competitor (close call) if the side
@@ -7565,18 +7567,20 @@ function analyze(data, opts) {
   // v0.7: verification is DISPLAY-ONLY (3-state) and never gates the
   // analysis. A ratio that came from this flight's own estimate (or the
   // pilot's pick between the top-2 pairs) is never "contradicted" by
-  // that same estimate; contradiction is reserved for entered/saved
-  // values that the flight's own pair estimate confidently disagrees
-  // with (>2%).
+  // that same estimate. The raw disagreement (>2%) computed here is
+  // gated below (v0.7.1, after the axes loop) into a CONFIDENT
+  // contradiction; only that gated form may label an entered/saved
+  // value "contradicted".
   const fromEst = (opts && opts.gearFromEstimate) || {};
-  const tailContra = !!(tailRatio && !fromEst.tail && estimates.tail && Math.abs(estimates.tail.ratio / tailRatio - 1) > 0.02);
-  const motorContra = !!(motorRatio && !fromEst.motor && estimates.motor && Math.abs(estimates.motor.ratio / motorRatio - 1) > 0.02);
+  let tailContra = !!(tailRatio && !fromEst.tail && estimates.tail && Math.abs(estimates.tail.ratio / tailRatio - 1) > 0.02);
+  let motorContra = !!(motorRatio && !fromEst.motor && estimates.motor && Math.abs(estimates.motor.ratio / motorRatio - 1) > 0.02);
   if (tailRatio && rotorHz > 0) {
     tailInfo = { ratio: tailRatio, predHz: rotorHz * tailRatio, verified: false, peakF: 0, stage: 'noPeak', state: 'unconfirmed' };
     let best = null;
     for (const pk of gearPeaks) if (Math.abs(pk.f / tailInfo.predHz - 1) <= 0.015 && (!best || pk.rawDb > best.rawDb)) best = pk;
     if (best) { tailInfo.verified = true; tailInfo.peakF = best.f; tailInfo.stage = 'ok'; tailInfo.state = 'verified'; }
-    else if (tailContra) tailInfo.state = 'contradicted';
+    // state 'contradicted' is assigned after the axes loop, once the
+    // confident-contradiction gate has been applied to tailContra.
   }
   if (motorRatio && rotorHz > 0) {
     motorInfo = { ratio: motorRatio, predHz: rotorHz * motorRatio, verified: false, peakF: 0, stage: 'noPeak', state: 'unconfirmed' };
@@ -7596,7 +7600,8 @@ function analyze(data, opts) {
       for (const pk of inGate) { const rc = carveResidAt(pk.f, tailFqV); if (rc >= 1.0 && rc >= carveResidAt(pk.f * 0.97, tailFqV) && rc >= carveResidAt(pk.f * 1.03, tailFqV) && (!bestC || rc > bestC.rc)) bestC = { f: pk.f, rc }; }
       if (bestC) { motorInfo.verified = true; motorInfo.peakF = bestC.f; motorInfo.stage = 'ok'; motorInfo.state = 'verified'; }
     }
-    if (!motorInfo.verified && motorContra) motorInfo.state = 'contradicted';
+    // state 'contradicted': assigned after the axes loop (gated), as
+    // with the tail side.
   }
 
   const axes = [];
@@ -7676,6 +7681,32 @@ function analyze(data, opts) {
     axes.push({ ax, name: axNames[ax], freqs, psdR, psdA, empAtt, lpfAtt, rpmAtt, statAtt, residAtt, peaks: peaks.slice(0, 8), delayMs, floorRms, residC, residS, rpmMain, hasTail: !!tailRatio, tailHz: tailRatio ? rotorHz * tailRatio : 0, motorHz: motorRatio ? rotorHz * motorRatio : 0, tailUnv: !!(tailRatio && tailInfo && tailInfo.state !== 'verified'), motorUnv: !!(motorRatio && motorInfo && motorInfo.state !== 'verified') });
   }
 
+  // v0.7.1: confident-contradiction gate. The raw >2% disagreement
+  // between an entered/saved ratio and this flight's pair estimate is
+  // NOT by itself evidence that the entered value is wrong: a carve-less
+  // smeared-plateau candidate can sit far from the true line (the R42
+  // motor artifact). A contradiction is only confident when BOTH hold:
+  // (a) the flight's headspeed scale check is NOT consistent (when the
+  // measured 1x line agrees with the expected 1x within 2%, the entered
+  // ratio's predicted position is trustworthy and the warning never
+  // fires), and (b) the winning pair is not a close call AND the
+  // candidate line has notch-carve support. This single gated
+  // definition drives the mismatch findings, the checklist wording,
+  // the 3-state display, and the UI's stale-value update prompt
+  // (exposed as estimates.confidentContra).
+  let alignS = null;
+  if (rotorHz > 0) for (const A of axes) for (const p of A.peaks) {
+    if (p.f > rotorHz * 0.8 && p.f < rotorHz * 1.2 && (!alignS || p.rawDb > alignS.rawDb)) alignS = { f: p.f, rawDb: p.rawDb };
+  }
+  const scaleConsistent = !!(alignS && alignS.f / rotorHz >= 0.98 && alignS.f / rotorHz <= 1.02);
+  const confidentContra = (raw, cand) => !!(raw && !scaleConsistent && cand && cand.carve && !(estimates.pair && estimates.pair.close));
+  tailContra = confidentContra(tailContra, estimates.tail);
+  motorContra = confidentContra(motorContra, estimates.motor);
+  if (tailContra && tailInfo) tailInfo.state = 'contradicted';
+  if (motorContra && motorInfo) motorInfo.state = 'contradicted';
+  estimates.scaleConsistent = scaleConsistent;
+  estimates.confidentContra = { tail: tailContra, motor: motorContra };
+
   // findings
   const findings = [];
   if (gate.bad) {
@@ -7689,9 +7720,9 @@ function analyze(data, opts) {
   const roll = axes[0];
   // v0.7 three-state verification (display only, never gates the analysis):
   // verified / unconfirmed (no evidence in this flight — NOT a wrong
-  // ratio) / contradicted (the flight's own pair estimate disagrees with
-  // an entered or saved value by >2%). tailContra / motorContra are
-  // computed next to tailInfo / motorInfo above.
+  // ratio) / contradicted (the confident-contradiction gate above:
+  // scale not consistent + non-close pair + carve-supported candidate).
+  // tailContra / motorContra hold the gated form from here on.
   if (!gate.bad && roll && rotorHz > 0) {
     // 1x alignment: strongest RAW peak within 0.8-1.2x of expected 1x (roll or pitch)
     let align = null;
@@ -7991,22 +8022,28 @@ function parseGear(id) { const raw = String(($el(id) || {}).value || '').trim();
   const v = parseFloat(raw); return isFinite(v) && v > 1 ? v : null; }
 function curTail() { return parseGear('tail-ratio'); }
 function curMotor() { return parseGear('motor-ratio'); }
+function rawGear(id) { return String(($el(id) || {}).value || '').trim(); }
 // Persist the current field values under the given craft (both sides
-// together; an emptied side is removed from the saved entry).
+// together; an emptied side is removed from the saved entry). The raw
+// field text is stored alongside the numeric value (v0.7.1): a tooth-
+// count expression like "120/19" must come back verbatim, not as a
+// long decimal.
 function persistFieldsToStore(craft) {
   if (!craft) return;
   const store = loadGearStore();
   const ent = Object.assign({}, store[craft] || {});
   const t = curTail(), m = curMotor();
-  if (t !== null) ent.tail = t; else delete ent.tail;
-  if (m !== null) ent.motor = m; else delete ent.motor;
+  if (t !== null) { ent.tail = t; ent.tailRaw = rawGear('tail-ratio'); } else { delete ent.tail; delete ent.tailRaw; }
+  if (m !== null) { ent.motor = m; ent.motorRaw = rawGear('motor-ratio'); } else { delete ent.motor; delete ent.motorRaw; }
   store[craft] = ent; saveGearStore(store);
 }
 // Fill the input fields from the craft's saved entry (or clear them).
+// The saved raw text wins over the numeric form so "120/19" restores
+// as "120/19".
 function applySavedToFields(craft) {
   const ent = (loadGearStore()[craft] || {});
-  $el('tail-ratio').value = ent.tail != null ? String(ent.tail) : '';
-  $el('motor-ratio').value = ent.motor != null ? String(ent.motor) : '';
+  $el('tail-ratio').value = ent.tail != null ? (ent.tailRaw ? ent.tailRaw : String(ent.tail)) : '';
+  $el('motor-ratio').value = ent.motor != null ? (ent.motorRaw ? ent.motorRaw : String(ent.motor)) : '';
   fieldsCraft = craft;
 }
 function analyzeNow(data) {
@@ -8141,7 +8178,18 @@ function render(r, fileName) {
       html += `<div class="finding"><p><span class="badge b-fact">${it.prio}</span><strong>${esc(it.title)}</strong>${it.cert ? ' <span class="badge" style="background:#475569;color:#fff">推定</span>' : ''}</p><p class="action">→ 変更：${esc(it.change)}</p><p>根拠：${esc(it.basis)}</p><p>予測：${esc(it.predict)}</p>${(it.notes || []).map(nt => `<p>注意：${esc(nt)}</p>`).join('')}</div>`;
     });
     if (P.items.length) html += '<p class="muted">試し方: 提案は全部出していますが、フライトテストは優先順位の上から1つずつ。他は触らず、同じバンク・同じ飛ばし方で再ログを取り、変更前後を比べてください。</p>';
-    if (P.gearUnverified && (P.gearUnverified.tail || P.gearUnverified.motor)) html += '<p class="muted">注： ' + [P.gearUnverified.tail ? 'テール比' : null, P.gearUnverified.motor ? 'モーター比' : null].filter(Boolean).join('・') + 'は未検証の推定値を使っています（グラフでは破線）。その比に依存する提案は、比が正しい前提の参考として読んでください。</p>';
+    if (P.gearUnverified && (P.gearUnverified.tail || P.gearUnverified.motor)) {
+      // v0.7.1: the note must describe the ACTUAL in-use source per side
+      // (v0.7 always claimed an estimate was in use, even for a manual
+      // input that merely could not be verified on this flight).
+      const gsrcN = (r._gear && r._gear.src) || {};
+      const sideNote = (k, lbl) => {
+        if (!P.gearUnverified[k]) return null;
+        return (gsrcN[k] === 'manual' || gsrcN[k] === 'saved') ? `入力した${lbl}はこのフライトでは確認できませんでした` : `${lbl}は未検証の推定値を使っています`;
+      };
+      const partsN = [sideNote('tail', 'テール比'), sideNote('motor', 'モーター比')].filter(Boolean);
+      if (partsN.length) html += `<p class="muted">注： ${partsN.join('。')}（グラフでは破線）。その比に依存する提案は、比が正しい前提の参考として読んでください。</p>`;
+    }
   }
   if (r.checklist && r.checklist.length) {
     const chip = { ok: ['OK', '#15803d'], warn: ['注意', '#b91c1c'], info: ['参考', '#475569'], bench: ['実機で確認', '#0e7490'] };
@@ -8153,9 +8201,15 @@ function render(r, fileName) {
   <div class="verdict v-na"><p>フィルター設定（ヘッダー申告）: LPF1 ${f0(s.lpf1Hz)} Hz（タイプ ${f0(s.lpf1Type)}）／ LPF2 ${f0(s.lpf2Hz)} Hz（タイプ ${f0(s.lpf2Type)}）／ 静的ノッチ ${esc(JSON.stringify(s.notchHz))} Hz ／ ダイナミックノッチ ${f0(s.dynCount)} 個・Q ${f1(s.dynQ / 10)}・${f0(s.dynMin)}〜${f0(s.dynMax)} Hz ／ RPMプリセット ${f0(s.rpmPreset)}・最小 ${f0(s.rpmMinHz)} Hz</p>
   <p>青とオレンジ（上段）の差が、下段の黒線（実測の総減衰）です。内訳のうち LPF・RPMメイン側・静的ノッチは理論計算、その他（ダイナミックノッチ、モデル誤差）は残差として推定しています。テール／モーター側の RPM ノッチは、ギア比がヘッダーに無いため、手入力・保存値・推定のいずれかで比が使われている分を理論に含めます。実測で裏付けが取れていない比については、理論線を破線で描き「推定・未検証」と表示します（解析自体は止めません）。理論寄与は実測総量で上限を切っています（瞬時値のノッチ中心は -60 dB 以下まで落ちますが、区間平均の実測ではそこまで見えません）。フィルター動作レートは 4000 Hz と仮定しています（500 Hz 以下の大きさにはほぼ影響しません）。テール比が使われている場合はヨーのグラフも表示します。</p></div>`;
   lastResult = r;
-  // Close-call runner-up pair: dotted candidate-B markers on every chart.
+  // Close-call runner-up pair: dotted candidate-B markers on every
+  // chart — but ONLY for a side whose in-use ratio comes from the
+  // estimate or a pick (v0.7.1). For a manual/saved side the candidates
+  // stay as text in the estimate card; drawing them on the charts too
+  // just clutters the picture.
   { const pr = (r.estimates && r.estimates.pair) || {}; const showAlt = pr.close && pr.second && !(r.segment.gate && r.segment.gate.bad);
-    for (const A of r.axes) { A.altTailHz = showAlt && pr.second.tail ? pr.second.tail.peakF : null; A.altMotorHz = showAlt && pr.second.motor ? pr.second.motor.peakF : null; } }
+    const gsrc = (r._gear && r._gear.src) || {};
+    const altOk = { tail: gsrc.tail === 'estimate' || gsrc.tail === 'pick', motor: gsrc.motor === 'estimate' || gsrc.motor === 'pick' };
+    for (const A of r.axes) { A.altTailHz = showAlt && altOk.tail && pr.second.tail ? pr.second.tail.peakF : null; A.altMotorHz = showAlt && altOk.motor && pr.second.motor ? pr.second.motor.peakF : null; } }
   renderEstCard(r);
   $el('report').innerHTML = html;
   $el('report-wrap').style.display = '';
@@ -8191,9 +8245,20 @@ function renderEstCard(r) {
   if (gateBad) {
     // Unsuitable flight: estimates are reference-only. No warnings, no
     // update prompts, nothing derived from them is presented as a finding.
+    // But a manual/saved value IS in use by the analysis even here, and
+    // the card must say so (v0.7.1: v0.7 hid the in-use rows entirely,
+    // so a typed value looked ignored on exactly these flights).
     h += '<p class="muted">このフライトは判定対象外のため、推定候補は参考値です（警告や更新の提案には使いません）。</p>';
-    h += `<p><strong>テール比</strong>： ${est.tail ? '推定候補 ≈' + est.tail.ratio.toFixed(2) + '（参考）' : '推定できませんでした'}</p>`;
-    h += `<p><strong>モーター比</strong>： ${est.motor ? '推定候補 ≈' + est.motor.ratio.toFixed(2) + '（参考）' : '推定できませんでした'}</p>`;
+    const grow = (kind, label) => {
+      const s = G.src[kind], v = G.val[kind];
+      if (s === 'manual') return `<p><strong>${label}</strong>： 手入力 ${v.toFixed(2)} を使用中（機体「${esc(G.craft)}」に保存済み）</p>`;
+      if (s === 'saved') return `<p><strong>${label}</strong>： 保存済みの値 ${v.toFixed(2)}（機体「${esc(G.craft)}」）を使用中</p>`;
+      if (s === 'pick') return v != null ? `<p><strong>${label}</strong>： 候補B ≈${v.toFixed(2)} を使用中（このフライト限り・推定）</p>` : `<p><strong>${label}</strong>： 候補B では「なし」（このフライト限り）</p>`;
+      const e = est[kind];
+      return `<p><strong>${label}</strong>： ${e ? '推定候補 ≈' + e.ratio.toFixed(2) + '（参考）' : '推定できませんでした'}</p>`;
+    };
+    h += grow('tail', 'テール比');
+    h += grow('motor', 'モーター比');
     card.innerHTML = h; return;
   }
   h += row('tail', 'テール比');
@@ -8207,12 +8272,18 @@ function renderEstCard(r) {
   // snoozes re-asking for that same estimated value.
   const ent = (loadGearStore()[G.craft] || {});
   const snooze = ent.snooze || {};
-  if (gate && gate.flightValid && pair && !pair.close) {
+  // v0.7.1: the prompt fires only on a CONFIDENT contradiction — the
+  // single gated definition computed in the analysis core
+  // (estimates.confidentContra: scale not consistent + pair not close
+  // + carve-supported candidate + >2% disagreement). A carve-less
+  // plateau candidate never prompts an update.
+  const cc = (r.estimates && r.estimates.confidentContra) || {};
+  if (gate && gate.flightValid) {
     for (const k of ['tail', 'motor']) {
+      if (!cc[k]) continue;
       const e = est[k]; if (!e) continue;
       if (G.src[k] !== 'manual' && G.src[k] !== 'saved') continue;
       const v = G.val[k]; if (v == null) continue;
-      if (Math.abs(v / e.ratio - 1) <= 0.02) continue;
       if (snooze[k] === +e.ratio.toFixed(2)) continue;
       h += `<p style="color:#b45309"><strong>ギア比が変わりましたか？</strong> ${k === 'tail' ? 'テール比' : 'モーター比'}の推定 ≈${e.ratio.toFixed(2)} が、現在の値 ${v.toFixed(2)} と ${(Math.abs(v / e.ratio - 1) * 100).toFixed(0)}% 食い違います。 <button data-adopt-est="${k}">推定値に更新する</button> <button data-dismiss-est="${k}">今のままにする</button></p>`;
     }
