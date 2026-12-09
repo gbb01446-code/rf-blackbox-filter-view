@@ -67,7 +67,7 @@
 
 <footer>
   <p>読み方： <span class="badge b-fact">確実</span> 実測した事実 ／ <span class="badge b-maybe">可能性</span> ログからの解釈（要テストフライトで確認）。推奨は一度に1つだけ変更し、変更前後のログで比べるのが前提です。このツールは「自分のログで何が起きているか分かるまで」の入口版で、フライトの狙いや体感までは判断しません。</p>
-  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.7.1</p>
+  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.7.2</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7190,16 +7190,59 @@ function pt1Mag(freqs, fc, fs) {
   }
   return out;
 }
-function lpfDb(freqs, type, fc) {
-  if (!(fc > 0)) return new Float64Array(freqs.length);
-  let mag;
-  if (type === 0) mag = pt1Mag(freqs, fc);                       // PT1
-  else if (type === 2 || type === 3) {                            // PT2 / PT3: cascaded PT1 (approx.)
-    mag = pt1Mag(freqs, fc * 1.5538); const m2 = pt1Mag(freqs, fc * 1.5538);
-    for (let i = 0; i < mag.length; i++) mag[i] *= m2[i];
-    if (type === 3) { const m3 = pt1Mag(freqs, fc * 1.9615); for (let i = 0; i < mag.length; i++) mag[i] *= m3[i]; }
-  } else mag = biquadMag(freqs, fc, 0.7071, 'lpf');               // BIQUAD (default)
+// First-order bilinear LPF (firmware firstOrderLPFInit, used by FILTER_TYPE
+// FIRST_ORDER and ORDER1): W = tan(pi*fc/fs), b0 = b1 = W/(W+1),
+// a1 = (W-1)/(W+1); H(z) = (b0 + b1 z^-1) / (1 + a1 z^-1). Prewarped, so the
+// magnitude at fc is exactly -3.01 dB (unlike the PT1 below).
+function fo1Mag(freqs, fc, fs) {
+  fs = fs || FS_FILT;
+  const W = Math.tan(Math.PI * fc / fs), b0 = W / (W + 1), a1 = (W - 1) / (W + 1);
   const out = new Float64Array(freqs.length);
+  for (let i = 0; i < freqs.length; i++) {
+    const w = 2 * Math.PI * freqs[i] / fs, zr = Math.cos(w), zi = -Math.sin(w);
+    const nr = b0 + b0 * zr, ni = b0 * zi;
+    const dr = 1 + a1 * zr, di = a1 * zi;
+    out[i] = Math.sqrt((nr * nr + ni * ni) / (dr * dr + di * di));
+  }
+  return out;
+}
+// Rotorflight FILTER_TYPE (firmware common/filter.h + common/filter.c
+// lowpassFilterInit; the gyro LPFs are initialised without LPF_EWMA, so the
+// PTn types are the plain PT filters, not the EWMA variants):
+//   0 NONE         nil filter: NO contribution, whatever Hz is stored
+//   1 FIRST_ORDER  firstOrderLPF (bilinear, prewarped) — fo1Mag/fo1Resp
+//   2 SECOND_ORDER biquadBesselLPF: biquad at BESSEL_C*fc, Q = BESSEL_Q
+//   3 PT1          pt1Filter (alpha = fc/(fc + fs/2pi))
+//   4 PT2          2 cascaded PT1 sections, gain from fc*1.553773974
+//   5 PT3          3 cascaded PT1 sections, gain from fc*1.961459177
+//   6 ORDER1       firstOrderLPF (same as FIRST_ORDER)
+//   7 BUTTER       biquad at BUTTER_C*fc = fc, Q = BUTTER_Q = 1/sqrt(2)
+//   8 BESSEL       biquad at BESSEL_C*fc, Q = BESSEL_Q (same as SECOND_ORDER)
+//   9 DAMPED       biquad at DAMPED_C*fc, Q = DAMPED_Q = 0.5
+// Unknown types fall through to the firmware default: the nil filter.
+// Every firmware init path clamps the cutoff via limitCutoff()
+// (0.475 * sampleRate); mirrored here.
+const LPF_BESSEL_C = 1.272019649, LPF_BESSEL_Q = 0.577350269; // 1/sqrt(3)
+const LPF_DAMPED_C = 1.553773974, LPF_DAMPED_Q = 0.5;
+const LPF_BUTTER_Q = 0.707106781; // 1/sqrt(2)
+function lpfClampFc(fc) { return Math.min(fc, 0.475 * FS_FILT); }
+function lpfDb(freqs, type, fc) {
+  const out = new Float64Array(freqs.length);
+  if (type === 0 || !(fc > 0)) return out; // NONE / no cutoff: nil filter
+  fc = lpfClampFc(fc);
+  let mag;
+  if (type === 1 || type === 6) mag = fo1Mag(freqs, fc);                    // FIRST_ORDER / ORDER1
+  else if (type === 3) mag = pt1Mag(freqs, fc);                             // PT1
+  else if (type === 4) {                                                    // PT2
+    mag = pt1Mag(freqs, fc * 1.553773974); const m2 = pt1Mag(freqs, fc * 1.553773974);
+    for (let i = 0; i < mag.length; i++) mag[i] *= m2[i];
+  } else if (type === 5) {                                                  // PT3
+    mag = pt1Mag(freqs, fc * 1.961459177); const m2 = pt1Mag(freqs, fc * 1.961459177), m3 = pt1Mag(freqs, fc * 1.961459177);
+    for (let i = 0; i < mag.length; i++) mag[i] *= m2[i] * m3[i];
+  } else if (type === 2 || type === 8) mag = biquadMag(freqs, fc * LPF_BESSEL_C, LPF_BESSEL_Q, 'lpf'); // SECOND_ORDER / BESSEL
+  else if (type === 9) mag = biquadMag(freqs, fc * LPF_DAMPED_C, LPF_DAMPED_Q, 'lpf');                 // DAMPED
+  else if (type === 7) mag = biquadMag(freqs, fc, LPF_BUTTER_Q, 'lpf');                                // BUTTER
+  else return out; // unknown type: firmware default is the nil filter
   for (let i = 0; i < freqs.length; i++) out[i] = 20 * Math.log10(Math.max(mag[i], 1e-9));
   return out;
 }
@@ -7238,16 +7281,27 @@ function pt1Resp(fc, f) {
   const den = dre * dre + dim * dim;
   return [alpha * dre / den, -alpha * dim / den];
 }
+// Complex response of the first-order bilinear LPF (see fo1Mag).
+function fo1Resp(fc, f) {
+  const fs = FS_FILT, W = Math.tan(Math.PI * fc / fs), b0 = W / (W + 1), a1 = (W - 1) / (W + 1);
+  const w = 2 * Math.PI * f / fs, zr = Math.cos(w), zi = -Math.sin(w);
+  const nr = b0 + b0 * zr, ni = b0 * zi;
+  const dr = 1 + a1 * zr, di = a1 * zi;
+  const den = dr * dr + di * di;
+  return [(nr * dr + ni * di) / den, (ni * dr - nr * di) / den];
+}
 function lpfResp(type, fc, f) {
-  if (!(fc > 0)) return [1, 0];
+  if (type === 0 || !(fc > 0)) return [1, 0]; // NONE / no cutoff: nil filter
+  fc = lpfClampFc(fc);
   const mul = (p, q) => [p[0] * q[0] - p[1] * q[1], p[0] * q[1] + p[1] * q[0]];
-  if (type === 0) return pt1Resp(fc, f);
-  if (type === 2 || type === 3) {
-    let r = mul(pt1Resp(fc * 1.5538, f), pt1Resp(fc * 1.5538, f));
-    if (type === 3) r = mul(r, pt1Resp(fc * 1.9615, f));
-    return r;
-  }
-  return biquadResp(fc, 0.7071, 'lpf', f);
+  if (type === 1 || type === 6) return fo1Resp(fc, f);                      // FIRST_ORDER / ORDER1
+  if (type === 3) return pt1Resp(fc, f);                                    // PT1
+  if (type === 4) { const r = pt1Resp(fc * 1.553773974, f); return mul(r, r); } // PT2
+  if (type === 5) { const r = pt1Resp(fc * 1.961459177, f); return mul(mul(r, r), r); } // PT3
+  if (type === 2 || type === 8) return biquadResp(fc * LPF_BESSEL_C, LPF_BESSEL_Q, 'lpf', f); // SECOND_ORDER / BESSEL
+  if (type === 9) return biquadResp(fc * LPF_DAMPED_C, LPF_DAMPED_Q, 'lpf', f);                // DAMPED
+  if (type === 7) return biquadResp(fc, LPF_BUTTER_Q, 'lpf', f);                              // BUTTER
+  return [1, 0]; // unknown type: firmware default is the nil filter
 }
 // Mean group delay (ms) over 5-20 Hz of a response function f -> [re, im].
 function groupDelayMs(respAt) {
@@ -7937,7 +7991,7 @@ function analyze(data, opts) {
       }
     }
     // --- LPF proposals (roll as reference; the setting is global) ---
-    if (st.lpf1Hz > 0) {
+    if (st.lpf1Hz > 0 && st.lpf1Type !== 0) { // a NONE LPF1 has no cutoff to move
       const curD = lpfDelayMs(st.lpf1Type, st.lpf1Hz);
       const mkPred = (hz2) => { const d1 = lpfDb(F, st.lpf1Type, hz2), d0 = lpfDb(F, st.lpf1Type, st.lpf1Hz); const pred = roll.psdA.map((v, i) => v + d1[i] - d0[i]); return { floor: bandRms(F, pred, 200, 500), delay: roll.delayMs + (lpfDelayMs(st.lpf1Type, hz2) - curD) }; };
       // raise: only with the 3-part evidence (opened-band check / floor cost / delay gain)
@@ -8197,8 +8251,17 @@ function render(r, fileName) {
     r.checklist.forEach((c) => { const cp = chip[c.st] || chip.info; html += `<div class="finding"><p><span class="badge" style="background:${cp[1]};color:#fff">${cp[0]}</span><strong>${esc(c.title)}</strong></p><p>${esc(c.text)}</p></div>`; });
   }
   const s = r.settings;
+  // FILTER_TYPE names (firmware). A NONE filter is OFF: any stored Hz is
+  // inert in the firmware and never enters the theory, so say so here too.
+  const LPF_TYPE_NAMES = ['NONE', 'FIRST_ORDER', 'SECOND_ORDER', 'PT1', 'PT2', 'PT3', 'ORDER1', 'BUTTER', 'BESSEL', 'DAMPED'];
+  const lpfTxt = (hz, type) => {
+    const nm = LPF_TYPE_NAMES[type] || ('タイプ ' + f0(type));
+    if (type === 0) return hz > 0 ? `OFF（${nm}・申告 ${f0(hz)} Hz は無効）` : `OFF（${nm}）`;
+    if (!(hz > 0)) return `OFF（${nm}・0 Hz）`;
+    return `${f0(hz)} Hz（${nm}）`;
+  };
   html += `<h3>前提と読み方</h3>
-  <div class="verdict v-na"><p>フィルター設定（ヘッダー申告）: LPF1 ${f0(s.lpf1Hz)} Hz（タイプ ${f0(s.lpf1Type)}）／ LPF2 ${f0(s.lpf2Hz)} Hz（タイプ ${f0(s.lpf2Type)}）／ 静的ノッチ ${esc(JSON.stringify(s.notchHz))} Hz ／ ダイナミックノッチ ${f0(s.dynCount)} 個・Q ${f1(s.dynQ / 10)}・${f0(s.dynMin)}〜${f0(s.dynMax)} Hz ／ RPMプリセット ${f0(s.rpmPreset)}・最小 ${f0(s.rpmMinHz)} Hz</p>
+  <div class="verdict v-na"><p>フィルター設定（ヘッダー申告）: LPF1 ${lpfTxt(s.lpf1Hz, s.lpf1Type)} ／ LPF2 ${lpfTxt(s.lpf2Hz, s.lpf2Type)} ／ 静的ノッチ ${esc(JSON.stringify(s.notchHz))} Hz ／ ダイナミックノッチ ${f0(s.dynCount)} 個・Q ${f1(s.dynQ / 10)}・${f0(s.dynMin)}〜${f0(s.dynMax)} Hz ／ RPMプリセット ${f0(s.rpmPreset)}・最小 ${f0(s.rpmMinHz)} Hz</p>
   <p>青とオレンジ（上段）の差が、下段の黒線（実測の総減衰）です。内訳のうち LPF・RPMメイン側・静的ノッチは理論計算、その他（ダイナミックノッチ、モデル誤差）は残差として推定しています。テール／モーター側の RPM ノッチは、ギア比がヘッダーに無いため、手入力・保存値・推定のいずれかで比が使われている分を理論に含めます。実測で裏付けが取れていない比については、理論線を破線で描き「推定・未検証」と表示します（解析自体は止めません）。理論寄与は実測総量で上限を切っています（瞬時値のノッチ中心は -60 dB 以下まで落ちますが、区間平均の実測ではそこまで見えません）。フィルター動作レートは 4000 Hz と仮定しています（500 Hz 以下の大きさにはほぼ影響しません）。テール比が使われている場合はヨーのグラフも表示します。</p></div>`;
   lastResult = r;
   // Close-call runner-up pair: dotted candidate-B markers on every
