@@ -67,7 +67,7 @@
 
 <footer>
   <p>読み方： <span class="badge b-fact">確実</span> 実測した事実 ／ <span class="badge b-maybe">可能性</span> ログからの解釈（要テストフライトで確認）。推奨は一度に1つだけ変更し、変更前後のログで比べるのが前提です。このツールは「自分のログで何が起きているか分かるまで」の入口版で、フライトの狙いや体感までは判断しません。</p>
-  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.7.2</p>
+  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.8</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7879,10 +7879,16 @@ function analyze(data, opts) {
   for (const bItem of benchItems) checklist.push(bItem);
 
   // ---------- proposals (spec: goals/rf-blackbox-filter-view/files/filter-view-proposal-engine-spec.md) ----------
-  const proposals = { composition: null, caution: null, items: [], none: false, gearUnverified: { tail: !!(tailRatio && tailInfo && tailInfo.state !== 'verified'), motor: !!(motorRatio && motorInfo && motorInfo.state !== 'verified') } };
+  const proposals = { composition: null, caution: null, items: [], experiments: [], expBasis: null, none: false, gearUnverified: { tail: !!(tailRatio && tailInfo && tailInfo.state !== 'verified'), motor: !!(motorRatio && motorInfo && motorInfo.state !== 'verified') } };
   const LINE_OK = 0.25;   // deg/s per line: at or below this, do not filter more (DPFlight reference value, provisional)
   const FLOOR_HIGH = 1.5; // deg/s, 200-500 Hz noise floor counted as "high" (provisional, to be calibrated on real logs)
   const LPF_STEP = 20;    // Hz, one LPF proposal step
+  // v0.8 experimental-proposal gates (spec: filter-view-proposal-presentation-spec.md,
+  // 論点A decision: RELATIVE criteria first; absolute constants are provisional,
+  // pending calibration on outside logs — the user's fleet is 380/R42 class
+  // while most RF users fly 550-700, so absolutes must not be tuned to it).
+  const EXP_UNEXPL_SHARE = 0.30; // unexplained delay must be >= 30% of the measured group delay
+  const EXP_CENTRE_BLOCK = 0.04; // a centre-dominant covered line blocks sufficiency when its centre band holds >= 4% of ALL residual power
   if (!gate.bad && roll && rotorHz > 0) {
     const lineTable = (A) => {
       const lines = [];
@@ -7920,7 +7926,7 @@ function analyze(data, opts) {
     if (p1) {
       const flArr = []; for (let i = 0; i < F.length; i++) if (F[i] > 100 && F[i] < 300) flArr.push(roll.psdA[i]);
       const pk1 = roll.peaks.find(p => Math.abs(p.f / rotorHz - 1) < 0.1);
-      if (pk1 && pk1.adcDb - medianOf(flArr) > 10) items.push({ group: 0, effect: p1.resid, cert: 0, kind: 'mech', title: '機械側の点検（フィルター変更より先）', change: 'ブレードのバランス／トラッキングを点検する', basis: `ロール 1× の残留は ${f2(p1.resid)} °/s で、周囲の帯域より ${(pk1.adcDb - medianOf(flArr)).toFixed(0)} dB 突出しています。`, predict: 'フィルターでは発生源そのものは減りません。', notes: ['1× の振動は回転体のアンバランスが原因のことが多く、ノッチで消しても根本は残ります。'] });
+      if (pk1 && pk1.adcDb - medianOf(flArr) > 10) items.push({ group: 0, effect: p1.resid, effectVal: p1.resid, delayDelta: 0, cert: 0, kind: 'mech', title: '機械側の点検（フィルター変更より先）', change: 'ブレードのバランス／トラッキングを点検する', basis: `ロール 1× の残留は ${f2(p1.resid)} °/s で、周囲の帯域より ${(pk1.adcDb - medianOf(flArr)).toFixed(0)} dB 突出しています。`, predict: 'フィルターでは発生源そのものは減りません。', notes: ['1× の振動は回転体のアンバランスが原因のことが多く、ノッチで消しても根本は残ります。'] });
     }
     // --- RPM notch Q proposals (roll / pitch, main harmonics with an applied notch) ---
     const minHzP = st.rpmMinHz > 0 ? st.rpmMinHz : 20, fadeHzP = 1.25 * minHzP;
@@ -7942,20 +7948,26 @@ function analyze(data, opts) {
           // replaces the former Q-up "depth" proposal.)
           const predWithDbl = () => { const nd0 = notchDb(A.freqs, rn.fc, rn.q, fader); const pred = A.psdA.map((v, i) => v + nd0[i]); return bandRms(A.freqs, pred, rn.fc - 2, rn.fc + 2); };
           const dblBasis = `${axJ} ${rn.harm}×（${rn.fc.toFixed(0)} Hz）の中心残留は ${f2(L.center)} °/s で肩 ${f2(L.shoulder)} °/s より大きく、中心付近で減衰を取りこぼしている形です。中心の深さ自体は Q では変わらないため、効くのは段数を増やす変更です。`;
-          const dblPredict = `そのラインの残留 ${f2(L.resid)} → ${f2(predWithDbl())} °/s（予測）。群遅延は +${f2(notchDelayMs(rn.fc, rn.q))} ms 程度増える見込み（予測）。`;
+          const dblAfter = predWithDbl();
+          const dblPredict = `そのラインの残留 ${f2(L.resid)} → ${f2(dblAfter)} °/s（予測）。群遅延は +${f2(notchDelayMs(rn.fc, rn.q))} ms 程度増える見込み（予測）。`;
           const dblNotes = ['前提: 回転数の物差し（ギア比設定）が実回転数と合っていること（ズレていると中心を外し続けます）。', '現在のノッチタイプはログに記録されないため、現状シングル前提の提案です。既にダブルになっている場合は読み飛ばしてください。', 'Q の変更とは同時に行わないでください。'];
           if (st.rpmPreset === 0) {
-            items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: L.resid - predWithDbl(), cert: 0, kind: 'rpmtype', title: `RPMノッチのダブル化（${axJ} ${rn.harm}×）`, change: `${axJ} ${rn.harm}× のノッチタイプ： シングル → ダブル`, basis: dblBasis, predict: dblPredict, notes: dblNotes });
+            items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: L.resid - dblAfter, effectVal: L.resid - dblAfter, delayDelta: notchDelayMs(rn.fc, rn.q), cert: 0, kind: 'rpmtype', title: `RPMノッチのダブル化（${axJ} ${rn.harm}×）`, change: `${axJ} ${rn.harm}× のノッチタイプ： シングル → ダブル`, basis: dblBasis, predict: dblPredict, notes: dblNotes });
           } else if (st.rpmPreset === 2 && rn.harm === 2) {
             // Medium -> High turns the 2x notch into a wider triple: the only
             // preset step that strengthens an already-covered line.
             const key = '2>3'; const S = (presetSteps[key] = presetSteps[key] || { from: 2, to: 3, strength: [], cover: [] }); S.strength.push({ t: `${axJ} ${rn.harm}×（中心残留 ${f2(L.center)} °/s）`, e: L.center });
           } else {
-            items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: L.resid - predWithDbl(), cert: 0, kind: 'rpmtype', title: `RPMノッチのダブル化（${axJ} ${rn.harm}×・Custom へ）`, change: `Custom に切り替えて ${axJ} ${rn.harm}× をシングル → ダブル`, basis: dblBasis, predict: dblPredict, notes: ['今のプリセットのままでは、このラインだけを強くできません。ダブル化はプリセットを離れて Custom で行います。', ...dblNotes] });
+            items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: L.resid - dblAfter, effectVal: L.resid - dblAfter, delayDelta: notchDelayMs(rn.fc, rn.q), cert: 0, kind: 'rpmtype', title: `RPMノッチのダブル化（${axJ} ${rn.harm}×・Custom へ）`, change: `Custom に切り替えて ${axJ} ${rn.harm}× をシングル → ダブル`, basis: dblBasis, predict: dblPredict, notes: ['今のプリセットのままでは、このラインだけを強くできません。ダブル化はプリセットを離れて Custom で行います。', ...dblNotes] });
           }
         } else if (L.shoulder >= LINE_OK && L.shoulder > L.center * 1.2 && (rn.harm === 1 || rn.harm === 2)) {
           const q2 = Math.max(1, Math.round(rn.q * 0.7 * 2) / 2); if (q2 >= rn.q) continue;
-          items.push({ group: comp.dominant === 'shoulder' ? 1 : 2, effect: L.shoulder - L.center, cert: 0, kind: 'rpmq', title: `RPMノッチの幅（${axJ} ${rn.harm}×）`, change: `Q ${f1d(rn.q)} → ${f1d(q2)}`, basis: `${axJ} ${rn.harm}×（${rn.fc.toFixed(0)} Hz）は中心 ${f2(L.center)} °/s に対して肩 ${f2(L.shoulder)} °/s が大きく、回転数の揺れで広がった裾が残っています。`, predict: `肩の残留は減る方向ですが、中心の減衰は浅くなります。群遅延は +${f2(Math.max(0, notchDelayMs(rn.fc, q2) - notchDelayMs(rn.fc, rn.q)))} ms 程度（予測）。`, notes: ['幅を広げる変更は位相コストと引き換えです。深くする（Q を上げる）変更とは同時に行わないでください。', ...(st.rpmPreset > 0 ? ['この変更はプリセットを離れ、Custom へ切り替えて行います。'] : [])] });
+          const qDelay = Math.max(0, notchDelayMs(rn.fc, q2) - notchDelayMs(rn.fc, rn.q));
+          // predicted shoulder after widening: apply the notch theory delta to the measured spectrum
+          const ndQ1 = notchDb(A.freqs, rn.fc, rn.q, fader), ndQ2 = notchDb(A.freqs, rn.fc, q2, fader);
+          const predQ = A.psdA.map((v, i) => v + ndQ2[i] - ndQ1[i]);
+          const shAfter = Math.sqrt(bandPow(A.freqs, predQ, rn.fc - 8, rn.fc - 3) + bandPow(A.freqs, predQ, rn.fc + 3, rn.fc + 8));
+          items.push({ group: comp.dominant === 'shoulder' ? 1 : 2, effect: L.shoulder - L.center, effectVal: L.shoulder - shAfter, delayDelta: qDelay, cert: 0, kind: 'rpmq', axKey: A.name + ':' + rn.harm, lineRef: { axJ, harm: rn.harm, fc: rn.fc, q: rn.q, q2, center: L.center, shoulder: L.shoulder }, title: `RPMノッチの幅（${axJ} ${rn.harm}×）`, change: `Q ${f1d(rn.q)} → ${f1d(q2)}`, basis: `${axJ} ${rn.harm}×（${rn.fc.toFixed(0)} Hz）は中心 ${f2(L.center)} °/s に対して肩 ${f2(L.shoulder)} °/s が大きく、回転数の揺れで広がった裾が残っています。`, predict: `肩の残留は減る方向ですが、中心の減衰は浅くなります。群遅延は +${f2(qDelay)} ms 程度（予測）。`, notes: ['幅を広げる変更は位相コストと引き換えです。深くする（Q を上げる）変更とは同時に行わないでください。', ...(st.rpmPreset > 0 ? ['この変更はプリセットを離れ、Custom へ切り替えて行います。'] : [])] });
         }
       }
     }
@@ -7979,7 +7991,7 @@ function analyze(data, opts) {
             const S = (presetSteps[key] = presetSteps[key] || { from: st.rpmPreset, to: st.rpmPreset + 1, strength: [], cover: [] }); S.cover.push({ t: `${axJ} ${h}×（残留 ${f2(L.resid)} °/s）`, e: L.resid });
           } else if (!items.some(it => it.kind === 'rpmadd' && it.harmKey === h)) {
             const higher = (st.rpmPreset === 1 && h >= 5) ? 'High まで上げれば追加されますが、変更が大きくなるため、Custom でこのノッチだけを足す方が切り分けは明確です。' : '今のプリセットの次の強さでも追加されません。';
-            items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: L.resid, cert: 0, kind: 'rpmadd', harmKey: h, title: `RPMノッチの追加（${h}×・Custom へ）`, change: `Custom に切り替えて メイン ${h}× のノッチを追加`, basis: `${axJ} ${h}×（${L.fc.toFixed(0)} Hz）の残留は ${f2(L.resid)} °/s ありますが、今の設定にはこのラインのノッチがありません。`, predict: '新たにノッチが入るため、そのラインの残留は減る見込みです（追加されるノッチの効きは再ログで確認してください）。', notes: ['プリセットを離れて Custom で行う変更です。' + higher] });
+            items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: L.resid, effectVal: L.resid, delayDelta: null, cert: 0, kind: 'rpmadd', harmKey: h, title: `RPMノッチの追加（${h}×・Custom へ）`, change: `Custom に切り替えて メイン ${h}× のノッチを追加`, basis: `${axJ} ${h}×（${L.fc.toFixed(0)} Hz）の残留は ${f2(L.resid)} °/s ありますが、今の設定にはこのラインのノッチがありません。`, predict: '新たにノッチが入るため、そのラインの残留は減る見込みです（追加されるノッチの効きは再ログで確認してください）。', notes: ['プリセットを離れて Custom で行う変更です。' + higher] });
           }
         }
       }
@@ -7987,7 +7999,7 @@ function analyze(data, opts) {
         const S = presetSteps[key], info = STEP_INFO[key];
         const trig = [...S.strength.map(s => '強化対象: ' + s.t), ...S.cover.map(s => '未カバーのライン: ' + s.t)];
         const eff = Math.max(0, ...S.strength.map(s => s.e), ...S.cover.map(s => s.e));
-        items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: eff, cert: 0, kind: 'rpmpreset', title: `RPMフィルター強さを上げる（${PRESET_NAME[S.from]} → ${PRESET_NAME[S.to]}）`, change: `RPM フィルター強さ ${PRESET_NAME[S.from]} → ${PRESET_NAME[S.to]}`, basis: `このログでは次のラインが対象です。${trig.join(' / ')}。`, predict: `このステップでは ${info ? info.adds : ''} が変わります。追加・強化されるノッチの効きは再ログで確認してください。`, notes: ['プリセットの変更は複数の変更が同時に入る「束」の変更です。単一変数の切り分けはできないため、再ログでは全体の変化として評価してください。', '他の提案（Q やタイプの変更）とは同時に行わないでください。'] });
+        items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: eff, effectVal: eff, delayDelta: null, cert: 0, kind: 'rpmpreset', title: `RPMフィルター強さを上げる（${PRESET_NAME[S.from]} → ${PRESET_NAME[S.to]}）`, change: `RPM フィルター強さ ${PRESET_NAME[S.from]} → ${PRESET_NAME[S.to]}`, basis: `このログでは次のラインが対象です。${trig.join(' / ')}。`, predict: `このステップでは ${info ? info.adds : ''} が変わります。追加・強化されるノッチの効きは再ログで確認してください。`, notes: ['プリセットの変更は複数の変更が同時に入る「束」の変更です。単一変数の切り分けはできないため、再ログでは全体の変化として評価してください。', '他の提案（Q やタイプの変更）とは同時に行わないでください。'] });
       }
     }
     // --- LPF proposals (roll as reference; the setting is global) ---
@@ -8001,13 +8013,13 @@ function analyze(data, opts) {
       for (const A of [axes[0], axes[1]]) { if (!A) continue; for (const pk of A.peaks) { if (pk.f < st.lpf1Hz * 0.9 || pk.f > upHz + 60) continue; const d1 = lpfDb(A.freqs, st.lpf1Type, upHz), d0 = lpfDb(A.freqs, st.lpf1Type, st.lpf1Hz); const pred = A.psdA.map((v, i) => v + d1[i] - d0[i]); const r2 = bandRms(A.freqs, pred, pk.f - 2, pk.f + 2); if (r2 >= LINE_OK) { blockedLine = { f: pk.f, r: r2 }; break; } } if (blockedLine) break; }
       const floorCost = up.floor - roll.floorRms, delayGain = roll.delayMs - up.delay;
       if (!blockedLine && floorCost <= Math.max(0.05, roll.floorRms * 0.05) && delayGain >= 0.15) {
-        items.push({ group: 2, effect: delayGain, cert: 0, kind: 'lpf', title: 'LPF1 を上げる（遅延の買い戻し）', change: `gyro LPF1 ${Math.round(st.lpf1Hz)} → ${upHz} Hz`, basis: `開く帯域（${Math.round(st.lpf1Hz)}〜${upHz + 60} Hz）に、ノッチでカバーされていない強いラインはありません。現在の群遅延はロール ${f1d(roll.delayMs)} ms、ノイズフロアは ${f2(roll.floorRms)} °/s です。`, predict: `群遅延 ${f1d(roll.delayMs)} → ${f1d(up.delay)} ms、ノイズフロア ${f2(roll.floorRms)} → ${f2(up.floor)} °/s（いずれも予測）。`, notes: ['LPF2 は変更しません。上げた分だけ高域のノイズフロアが通るため、サーボの鳴き・発熱をフライト後に確認してください。'] });
+        items.push({ group: 2, effect: delayGain, effectVal: delayGain, delayDelta: up.delay - roll.delayMs, lpfDir: 'up', cert: 0, kind: 'lpf', title: 'LPF1 を上げる（遅延の買い戻し）', change: `gyro LPF1 ${Math.round(st.lpf1Hz)} → ${upHz} Hz`, basis: `開く帯域（${Math.round(st.lpf1Hz)}〜${upHz + 60} Hz）に、ノッチでカバーされていない強いラインはありません。現在の群遅延はロール ${f1d(roll.delayMs)} ms、ノイズフロアは ${f2(roll.floorRms)} °/s です。`, predict: `群遅延 ${f1d(roll.delayMs)} → ${f1d(up.delay)} ms、ノイズフロア ${f2(roll.floorRms)} → ${f2(up.floor)} °/s（いずれも予測）。`, notes: ['LPF2 は変更しません。上げた分だけ高域のノイズフロアが通るため、サーボの鳴き・発熱をフライト後に確認してください。'] });
       }
       // lower: only when the floor is high in absolute terms
       const floorThresh = comp.dominant === 'floor' ? 1.0 : FLOOR_HIGH;
       if (roll.floorRms >= floorThresh && st.lpf1Hz - LPF_STEP >= 40) {
         const dnHz = st.lpf1Hz - LPF_STEP, dn = mkPred(dnHz);
-        items.push({ group: comp.dominant === 'floor' ? 1 : 2, effect: roll.floorRms - dn.floor, cert: 0, kind: 'lpf', title: 'LPF1 を下げる（ノイズフロアの抑制）', change: `gyro LPF1 ${Math.round(st.lpf1Hz)} → ${dnHz} Hz`, basis: `フィルター後のノイズフロア（200–500 Hz）はロール ${f2(roll.floorRms)} °/s と高めです。D 項のノイズとサーボ jitter に出やすい水準です。`, predict: `ノイズフロア ${f2(roll.floorRms)} → ${f2(dn.floor)} °/s、群遅延 ${f1d(roll.delayMs)} → ${f1d(dn.delay)} ms（いずれも予測）。`, notes: ['遅延が増える変更です。止まりの感触が鈍くならないか、フライトで確認してください。'] });
+        items.push({ group: comp.dominant === 'floor' ? 1 : 2, effect: roll.floorRms - dn.floor, effectVal: roll.floorRms - dn.floor, delayDelta: dn.delay - roll.delayMs, lpfDir: 'dn', cert: 0, kind: 'lpf', title: 'LPF1 を下げる（ノイズフロアの抑制）', change: `gyro LPF1 ${Math.round(st.lpf1Hz)} → ${dnHz} Hz`, basis: `フィルター後のノイズフロア（200–500 Hz）はロール ${f2(roll.floorRms)} °/s と高めです。D 項のノイズとサーボ jitter に出やすい水準です。`, predict: `ノイズフロア ${f2(roll.floorRms)} → ${f2(dn.floor)} °/s、群遅延 ${f1d(roll.delayMs)} → ${f1d(dn.delay)} ms（いずれも予測）。`, notes: ['遅延が増える変更です。止まりの感触が鈍くならないか、フライトで確認してください。'] });
       }
     }
     // --- static notch for a fixed-frequency stray peak ---
@@ -8022,15 +8034,110 @@ function analyze(data, opts) {
           let wHalf = 3; { let li = 0; for (let i = 0; i < F.length; i++) if (Math.abs(F[i] - stray.f) < Math.abs(F[li] - stray.f)) li = i; const lvl = roll.psdR[li] - 3; let a = li, b = li; while (a > 0 && roll.psdR[a] > lvl) a--; while (b < F.length - 1 && roll.psdR[b] > lvl) b++; wHalf = Math.max(3, (F[b] - F[a]) / 2); }
           const cut = Math.max(10, Math.round(stray.f - Math.max(5, wHalf)));
           const qS = notchQ(Math.round(stray.f), cut);
-          if (qS > 0) { const nd = notchDb(F, Math.round(stray.f), qS, 1); const pred = roll.psdA.map((v, i) => v + nd[i]); items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: rS - bandRms(F, pred, stray.f - 2, stray.f + 2), cert: 0, kind: 'static', title: '静的ノッチの追加（固定周波数の山）', change: `静的ノッチ ${Math.round(stray.f)} Hz / cutoff ${cut} Hz を ON`, basis: `約 ${stray.f.toFixed(0)} Hz の山はメイン／テール／モーターの倍音と合わず、フィルター後の残留は ${f2(rS)} °/s です。`, predict: `その山の残留 ${f2(rS)} → ${f2(bandRms(F, pred, stray.f - 2, stray.f + 2))} °/s（予測）。`, notes: ['1本のログでは、この山が回転数について動くのか固定なのか判断できません。別のヘッドスピード（別バンク）のログでも同じ周波数に出ることを確認してから入れてください。'] }); }
+          if (qS > 0) { const nd = notchDb(F, Math.round(stray.f), qS, 1); const pred = roll.psdA.map((v, i) => v + nd[i]); const stAfter = bandRms(F, pred, stray.f - 2, stray.f + 2); items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: rS - stAfter, effectVal: rS - stAfter, delayDelta: notchDelayMs(Math.round(stray.f), qS), cert: 0, kind: 'static', title: '静的ノッチの追加（固定周波数の山）', change: `静的ノッチ ${Math.round(stray.f)} Hz / cutoff ${cut} Hz を ON`, basis: `約 ${stray.f.toFixed(0)} Hz の山はメイン／テール／モーターの倍音と合わず、フィルター後の残留は ${f2(rS)} °/s です。`, predict: `その山の残留 ${f2(rS)} → ${f2(stAfter)} °/s（予測）。`, notes: ['1本のログでは、この山が回転数について動くのか固定なのか判断できません。別のヘッドスピード（別バンク）のログでも同じ周波数に出ることを確認してから入れてください。'] }); }
         }
       }
     }
-    // --- dynamic notch count (estimate only: placement is not in the log) ---
-    const maxLine = rLines.reduce((m, L) => Math.max(m, L.resid), 0);
-    if (st.dynCount >= 3 && maxLine < LINE_OK && roll.floorRms < FLOOR_HIGH) {
-      items.push({ group: 3, effect: 0, cert: 1, kind: 'dyn', title: 'ダイナミックノッチを減らす（遅延の買い戻し・推定）', change: `ダイナミックノッチ ${Math.round(st.dynCount)} → ${Math.round(st.dynCount) - 1} 個`, basis: `最大のライン残留は ${f2(maxLine)} °/s、ノイズフロアは ${f2(roll.floorRms)} °/s で、現状でも十分に小さい水準です。`, predict: '遅延は減る方向、残留は増える可能性がありますが、変化量は数値化しません（下記の注意）。', notes: ['ダイナミックノッチの実配置はログに記録されないため、この提案の効果は推定です。再ログで残留が増えていないことを必ず確認してください。'] });
+    // ---------- v0.8: delay-cost / self-evaluation decoration (spec 論点E) ----------
+    // Every proposal carries an explicit delay cost and a self-evaluation
+    // line DERIVED BY RULE from its own computed numbers (predicted effect
+    // vs delay cost), never free text per proposal type. The ratio bands
+    // (deg/s of predicted effect per ms of delay cost) are provisional,
+    // pending outside-log calibration like the other thresholds.
+    const EVAL_RATIO_GOOD = 1.5, EVAL_RATIO_MID = 0.5;
+    const delayCostText = (it) => {
+      if (it.kind === 'expdyn') return '減る方向（量は幅つき推定のみ・予測の項）';
+      if (it.delayDelta === null || it.delayDelta === undefined) return '増える方向（量は予測しません）';
+      if (Math.abs(it.delayDelta) < 0.005) return 'なし（群遅延は変わりません）';
+      if (it.delayDelta > 0) return `群遅延 +${it.delayDelta.toFixed(2)} ms（予測）`;
+      return `なし（群遅延は ${(-it.delayDelta).toFixed(2)} ms 減ります・予測）`;
+    };
+    const selfEvalText = (it) => {
+      if (it.kind === 'expdyn') return '効果（遅延の買い戻し）は推定の幅でしか言えず、テストで確かめる変更です。';
+      if (it.kind === 'lpf' && it.lpfDir === 'up') return '遅延を買い戻す変更で、ノイズフロアの増加は小さい見込みです（発火条件で確認済み）。';
+      if (it.delayDelta === null || it.delayDelta === undefined) return '遅延コストの量が予測できないため、効果とコストの比較は再ログで行う変更です。';
+      if (Math.abs(it.delayDelta) < 0.005) return '遅延コストなしで効果が見込める変更です。';
+      if (it.delayDelta < 0) return '遅延が減る方向の変更です。';
+      const r = it.effectVal / it.delayDelta;
+      if (r >= EVAL_RATIO_GOOD) return '効果とコストが見合う変更です。';
+      if (r >= EVAL_RATIO_MID) return '効果は限定的で、遅延コストと見比べる変更です。';
+      return '効果に対してコスト先行の変更です。';
+    };
+    // ---------- v0.8: experimental proposals (spec 論点2/B/C) ----------
+    // Replaces the old "all quiet" dyn item. The basis is per-component
+    // sufficiency + a relative unexplained-delay share; see EXP_* above.
+    const fadedNotchDelayMs = (fc, Q, fader) => {
+      if (!(fader > 0)) return 0;
+      if (fader >= 1) return notchDelayMs(fc, Q);
+      return groupDelayMs((f) => { const h = biquadResp(fc, Q, 'notch', f); return [1 + fader * (h[0] - 1), fader * h[1]]; });
+    };
+    const explainedDelayMs = (A) => {
+      let s = lpfDelayMs(st.lpf1Type, st.lpf1Hz) + lpfDelayMs(st.lpf2Type, st.lpf2Hz);
+      for (const rn of A.rpmMain) { const fd = Math.min(1, Math.max(0, (rn.fc - minHzP) / (fadeHzP - minHzP || 1))); s += fadedNotchDelayMs(rn.fc, rn.q, fd); }
+      return s;
+    };
+    const experiments = [];
+    const totPow = comp.totalDeg * comp.totalDeg;
+    // mechanical roll 1x: the same stand-out condition as the mech proposal
+    const pk1x = roll.peaks.find(p => Math.abs(p.f / rotorHz - 1) < 0.1);
+    const flArr2 = []; for (let i = 0; i < F.length; i++) if (F[i] > 100 && F[i] < 300) flArr2.push(roll.psdA[i]);
+    const mech1x = !!(pk1x && pk1x.adcDb - medianOf(flArr2) > 10);
+    const explainedMs = explainedDelayMs(roll);
+    const unexplMs = isFinite(roll.delayMs) ? Math.max(0, roll.delayMs - explainedMs) : 0;
+    const unexplShare = isFinite(roll.delayMs) && roll.delayMs > 0 ? unexplMs / roll.delayMs : 0;
+    const coveredHarm = new Set(roll.rpmMain.map(rn => String(rn.harm)));
+    const centreBlockedBy = rLines.filter(L => coveredHarm.has(String(L.harm)) && !(mech1x && L.harm === 1) && L.center > L.shoulder && totPow > 0 && (L.center * L.center) / totPow >= EXP_CENTRE_BLOCK);
+    const dynBasis = st.dynCount >= 3 && comp.dominant !== 'line' && centreBlockedBy.length === 0 && unexplShare >= EXP_UNEXPL_SHARE;
+    proposals.expBasis = { measuredDelay: roll.delayMs, explainedDelay: explainedMs, unexplainedShare: unexplShare, centreBlockedBy: centreBlockedBy.map(L => L.label), dominant: comp.dominant, dynBasis };
+    const maxLineR = rLines.reduce((m, L) => Math.max(m, L.resid), 0);
+    if (dynBasis) {
+      const N = Math.round(st.dynCount);
+      experiments.push({
+        kind: 'expdyn', title: 'ダイナミックノッチを1つ減らす（遅延の買い戻しテスト）',
+        purpose: `実測の群遅延 ${f1d(roll.delayMs)} ms のうち、理論（LPF＋RPMノッチ）で説明できるのは ${f1d(explainedMs)} ms で、残り ${f1d(unexplMs)} ms（全体の ${(unexplShare * 100).toFixed(0)}%）の出所はログに記録されていません。この「説明のつかない遅延」がダイナミックノッチ群の負担かどうかを確かめるテストです。フィルターの効きは要素ごとに足りています（ライン中心は飽和し、残留はライン支配ではありません）${mech1x ? '。なおロール 1× の残りは機械側の発生源が疑われるため、このテストの成否には含めません' : ''}。`,
+        change: `dyn_notch_count（ダイナミックノッチ数） ${N} → ${N - 1}`,
+        restore: `dyn_notch_count = ${N}（現在の値）`,
+        procedure: [`変更前に現在の値（dyn_notch_count = ${N}）を控えてください。戻す先はこの値です。`, '変更は dyn_notch_count を1つ減らす、これだけです。他の設定は一切触らないでください（同時に変えると再評価が成立しません）。', '最初のフライトは短く、ホバー中心で、同じバンクで飛ばし、異常がないか感触を確かめてください。', '問題なければ同じバンクで通常フライトを1本飛ばしてログを取り、このツールで読み直して下の成功条件／撤回条件と比べてください。'],
+        success: [`群遅延（ロール、5–20 Hz）が今回の ${f1d(roll.delayMs)} ms を下回る`, `残留の合計（ロール、20–500 Hz）が今回の ${f2(comp.totalDeg)} °/s から1割以上増えていない`, `ライン残留の最大値が今回の ${f2(maxLineR)} °/s を大きく（25%以上）上回らない`],
+        retreat: ['残留の合計が今回より1割を超えて増えた', 'いずれかのライン残留が今回の最大値を25%以上上回った', `当てはまったら dyn_notch_count を ${N} に戻してください。`],
+        abort: ['新しい振動や異音、サーボの唸り・発熱、止まりや操縦感の明らかな変化を感じたら、データ取りを続けず、その場で着陸して dyn_notch_count を元の値に戻してください。'],
+        branches: ['成功（遅延が下がり、残留が条件内）→ そのまま採用して止めます。これ以上減らすのは今回のテストの対象外です。', '残留が育った → ダイナミックノッチが実際に仕事をしていた証拠です。元の値に戻し、育った成分（肩なら RPM ノッチの幅、特定のラインならそのラインのノッチ）が次の対象になります。', `ほぼ変化なし（遅延・残留とも誤差の範囲）→ ダイナミックノッチは遅延の主因ではありませんでした。次の容疑は LPF1（現在 ${Math.round(st.lpf1Hz)} Hz）の側へ移ります。`],
+        predict: `群遅延は 0〜${f1d(unexplMs)} ms の範囲で減る可能性があります（推定・幅つき。ダイナミックノッチの実配置は記録されないため、点での予測はしません）。残留は増える可能性があります。`,
+        delayDelta: null, effectVal: unexplMs,
+      });
+    } else if (comp.dominant === 'shoulder' && scaleOk) {
+      // No basis for the dyn test, but the decidable experiment is a
+      // notch-width test on the most shoulder-dominant line. The item
+      // moves out of the regular section (never duplicated).
+      const candQ = items.filter(it => it.kind === 'rpmq' && it.lineRef);
+      if (candQ.length) {
+        candQ.sort((a, b) => b.lineRef.shoulder - a.lineRef.shoulder);
+        const srcQ = candQ[0], LR = srcQ.lineRef;
+        items.splice(items.indexOf(srcQ), 1);
+        experiments.push({
+          kind: 'expq', title: `RPMノッチの幅のテスト（${LR.axJ} ${LR.harm}×）`,
+          purpose: `${LR.axJ} ${LR.harm}×（${LR.fc.toFixed(0)} Hz）は中心 ${f2(LR.center)} °/s に対して肩 ${f2(LR.shoulder)} °/s が支配的で、残りは回転数の揺れで広がった裾です。幅（Q を下げる）で裾をどこまで拾えるかは、次のフライトの揺れ方に依存するため、予測では決着がつきません。Q を下げて再ログし、肩の残留と遅延の実測で判断するテストです。`,
+          change: `${LR.axJ} ${LR.harm}× の Q ${f1d(LR.q)} → ${f1d(LR.q2)}`,
+          restore: `${LR.axJ} ${LR.harm}× の Q = ${f1d(LR.q)}（現在の値）`,
+          procedure: [`変更前に現在の値（${LR.axJ} ${LR.harm}× の Q = ${f1d(LR.q)}）を控えてください。戻す先はこの値です。`, '変更はこのラインの Q を下げる、これだけです。他の設定は一切触らないでください（同時に変えると再評価が成立しません）。', '最初のフライトは短く、ホバー中心で、同じバンクで飛ばし、異常がないか感触を確かめてください。', '問題なければ同じバンクで通常フライトを1本飛ばしてログを取り、このツールで読み直して下の成功条件／撤回条件と比べてください。'],
+          success: [`肩の残留（${LR.axJ} ${LR.harm}×）が今回の ${f2(LR.shoulder)} °/s より減る`, `中心の残留が今回の ${f2(LR.center)} °/s から大きく（25%以上）悪化しない`, `群遅延の増加が予測（+${f2(srcQ.delayDelta)} ms）の範囲に収まる`],
+          retreat: ['肩の残留が減らなかった', '中心の残留が25%以上悪化した', `当てはまったら Q を ${f1d(LR.q)} に戻してください。`],
+          abort: [`新しい振動や異音、サーボの唸り・発熱、止まりや操縦感の明らかな変化を感じたら、データ取りを続けず、その場で着陸して Q を ${f1d(LR.q)} に戻してください。`],
+          branches: ['成功（肩が減り、条件内）→ そのまま採用します。他のラインにも広げるかどうかは、別途このログで判断してください。', 'ほぼ変化なし → 幅では届かない裾（回転数の揺れが大きい）です。Q を元に戻し、この肩は「追わない」判断に切り替えてください。', '中心が悪化した → 幅を広げた分だけ中心の効きが削れています。Q を元に戻してください。'],
+          predict: srcQ.predict,
+          delayDelta: srcQ.delayDelta, effectVal: srcQ.effectVal,
+        });
+      }
     }
+    // 論点C (option ii): while an experiment stands, RPM-notch-family
+    // regular proposals stay listed but carry the sequencing note.
+    if (experiments.length) {
+      const CNOTE = 'この提案の前提は、実験的提案の結果で変わる可能性があります（実験で残留の出方が変われば、この提案の根拠や優先度も変わります）。実験的提案の結果が出てから判断してください。';
+      for (const it of items) if (it.kind === 'rpmq' || it.kind === 'rpmtype' || it.kind === 'rpmpreset' || it.kind === 'rpmadd') it.notes.push(CNOTE);
+    }
+    for (const it of items) { it.delayCost = delayCostText(it); it.selfEval = selfEvalText(it); }
+    for (const ex of experiments) { ex.delayCost = delayCostText(ex); ex.selfEval = selfEvalText(ex); }
+    proposals.experiments = experiments;
     items.sort((a, b) => (a.group - b.group) || (b.effect - a.effect) || (a.cert - b.cert));
     items.forEach((it, i) => { it.prio = i + 1; });
     proposals.items = items;
@@ -8218,6 +8325,8 @@ function render(r, fileName) {
     html += `<h3>${axJP[A.name]} — 上段：振動の強さ</h3><canvas id="psd-${A.name}"></canvas>
              <h3>${axJP[A.name]} — 下段：減衰の内訳（色分け面積）</h3><canvas id="att-${A.name}"></canvas>`;
   }
+  html += `<div class="guide"><strong>グラフの読み方：オレンジ（残差・推定）について</strong><br>
+      オレンジは、実測の総減衰から「設定されたフィルターの理論」で説明できる分を差し引いた残りで、推定値です。中身はひとつではなく、ダイナミックノッチの働き・回転数の揺れで広がったラインの肩・理論モデルの誤差などが混ざっています。オレンジが大きいことが、そのままフィルター不足を意味するわけではありません。とくにラインの肩（中心の周りに広がった部分）は回転数の揺れによるものが大半で、RPMノッチの幅を広げてもほとんど減りません。オレンジは「潰すべき対象」ではなく、内訳を読むための目安として扱ってください。</div>`;
   html += `<h3>コメント（実測からの所見と次の一手）</h3>`;
   r.findings.forEach((fd, i) => {
     html += `<div class="finding${fd.warn ? ' warn' : ''}"><p><span class="badge b-fact">${i + 1}</span><strong>${esc(fd.title)}</strong>${fd.unverified ? ' <span class="badge" style="background:#475569;color:#fff">推定・未検証</span>' : ''}</p><p>${esc(fd.body)}</p>${fd.action ? `<p class="action">→ 次の一手：${esc(fd.action)}</p>` : ''}</div>`;
@@ -8227,9 +8336,9 @@ function render(r, fileName) {
     html += '<h3>提案（優先順位つき・注意事項つき）</h3>';
     if (P.caution) html += `<div class="finding warn"><p><span class="badge b-fact">!</span><strong>${esc(P.caution.title)}</strong></p><p>${esc(P.caution.text)}</p></div>`;
     if (P.composition) { const c = P.composition; html += `<p class="muted">残留の内訳（ロール、20–500 Hz、合計 ${c.totalDeg.toFixed(2)} °/s）: ライン ${(c.line * 100).toFixed(0)}% ／ 肩 ${(c.shoulder * 100).toFixed(0)}% ／ ノイズフロア ${(c.floor * 100).toFixed(0)}%</p>`; }
-    if (P.none) html += `<div class="finding"><p><span class="badge b-fact">✓</span><strong>フィルターの変更は不要です</strong></p><p>ライン残留もノイズフロアも、現状で十分に小さい水準です。今の設定のまま飛ばしてください。</p></div>`;
+    if (P.none && !P.experiments.length) html += `<div class="finding"><p><span class="badge b-fact">✓</span><strong>フィルターの変更は不要です</strong></p><p>ライン残留もノイズフロアも、現状で十分に小さい水準です。今の設定のまま飛ばしてください。</p></div>`;
     P.items.forEach((it) => {
-      html += `<div class="finding"><p><span class="badge b-fact">${it.prio}</span><strong>${esc(it.title)}</strong>${it.cert ? ' <span class="badge" style="background:#475569;color:#fff">推定</span>' : ''}</p><p class="action">→ 変更：${esc(it.change)}</p><p>根拠：${esc(it.basis)}</p><p>予測：${esc(it.predict)}</p>${(it.notes || []).map(nt => `<p>注意：${esc(nt)}</p>`).join('')}</div>`;
+      html += `<div class="finding"><p><span class="badge b-fact">${it.prio}</span><strong>${esc(it.title)}</strong>${it.cert ? ' <span class="badge" style="background:#475569;color:#fff">推定</span>' : ''}</p><p class="action">→ 変更：${esc(it.change)}</p><p>根拠：${esc(it.basis)}</p><p>予測：${esc(it.predict)}</p><p>遅延コスト：${esc(it.delayCost || '')}</p><p>自己評価：${esc(it.selfEval || '')}</p>${(it.notes || []).map(nt => `<p>注意：${esc(nt)}</p>`).join('')}</div>`;
     });
     if (P.items.length) html += '<p class="muted">試し方: 提案は全部出していますが、フライトテストは優先順位の上から1つずつ。他は触らず、同じバンク・同じ飛ばし方で再ログを取り、変更前後を比べてください。</p>';
     if (P.gearUnverified && (P.gearUnverified.tail || P.gearUnverified.motor)) {
@@ -8244,6 +8353,16 @@ function render(r, fileName) {
       const partsN = [sideNote('tail', 'テール比'), sideNote('motor', 'モーター比')].filter(Boolean);
       if (partsN.length) html += `<p class="muted">注： ${partsN.join('。')}（グラフでは破線）。その比に依存する提案は、比が正しい前提の参考として読んでください。</p>`;
     }
+  }
+  if (r.proposals && r.proposals.experiments && r.proposals.experiments.length) {
+    const P = r.proposals;
+    html += '<h3>実験的提案（テストで確かめる提案）</h3>';
+    html += `<div class="guide"><strong>実験的提案について（必ず読んでください）</strong><br>
+        実験的提案は、ログの予測だけでは結論が出ない疑問を、実際に1回テストフライトして次のログで確かめるための提案です。効果の見込みは幅つきの推定で、約束ではありません。変更は提案に書かれた1項目だけにし、変更前の値を必ず控えてください。フライト中に新しい振動や異音、サーボの唸り・発熱、操縦感の明らかな変化を感じたら、データ取りを続けず、その場でテストを中止して着陸し、設定を元に戻してください。</div>`;
+    const ul = (arr) => '<ul style="margin:4px 0 8px 18px;padding:0">' + arr.map(s => `<li>${esc(s)}</li>`).join('') + '</ul>';
+    P.experiments.forEach((ex) => {
+      html += `<div class="finding"><p><span class="badge" style="background:#b45309;color:#fff">実験</span><strong>${esc(ex.title)}</strong></p><p>目的：${esc(ex.purpose)}</p><p class="action">→ 変更：${esc(ex.change)}（戻す値：${esc(ex.restore)}）</p><p>手順：</p>${ul(ex.procedure)}<p>成功条件：</p>${ul(ex.success)}<p>撤回条件：</p>${ul(ex.retreat)}<p>中止条件：</p>${ul(ex.abort)}<p>結果の分岐：</p>${ul(ex.branches)}<p>予測：${esc(ex.predict)}</p><p>遅延コスト：${esc(ex.delayCost || '')}</p><p>自己評価：${esc(ex.selfEval || '')}</p></div>`;
+    });
   }
   if (r.checklist && r.checklist.length) {
     const chip = { ok: ['OK', '#15803d'], warn: ['注意', '#b91c1c'], info: ['参考', '#475569'], bench: ['実機で確認', '#0e7490'] };

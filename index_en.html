@@ -67,7 +67,7 @@
 
 <footer>
   <p>How to read the findings: every number comes from this log's own measurements. Change one thing at a time and compare before/after with a new log.</p>
-  <p>Decoding uses the Rotorflight Blackbox Explorer parser itself (rotorflight-blackbox release/2.3.0, GPL). Filter View v0.7.2 (EN)</p>
+  <p>Decoding uses the Rotorflight Blackbox Explorer parser itself (rotorflight-blackbox release/2.3.0, GPL). Filter View v0.8 (EN)</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7876,9 +7876,19 @@ function analyze(data, opts) {
   for (const bItem of benchItems) checklist.push(bItem);
 
   // ---------- proposals (spec: goals/rf-blackbox-filter-view/files/filter-view-proposal-engine-spec.md) ----------
-  const proposals = { composition: null, caution: null, items: [], none: false, gearUnverified: { tail: !!(tailRatio && tailInfo && tailInfo.state !== 'verified'), motor: !!(motorRatio && motorInfo && motorInfo.state !== 'verified') } };
+  const proposals = { composition: null, caution: null, items: [], experiments: [], expBasis: null, none: false, gearUnverified: { tail: !!(tailRatio && tailInfo && tailInfo.state !== 'verified'), motor: !!(motorRatio && motorInfo && motorInfo.state !== 'verified') } };
   const LINE_OK = 0.25;   // deg/s per line: at or below this, do not filter more (DPFlight reference value, provisional)
   const FLOOR_HIGH = 1.5; // deg/s, 200-500 Hz noise floor counted as "high" (provisional, to be calibrated on real logs)
+  // v0.8 experimental-proposal gates (spec 論点A/B): RELATIVE quantities
+  // first, so the criteria travel across airframe sizes. EXP_UNEXPL_SHARE:
+  // the unexplained part (measured group delay minus the theory-explained
+  // LPF+RPM part) must be at least this share of the measured delay.
+  // EXP_CENTRE_BLOCK: a notch-covered line blocks "sufficiency" only when
+  // its centre band holds at least this share of ALL residual power (and
+  // its centre exceeds its shoulder). Both values are provisional,
+  // pending calibration on outside logs (550-700 class centred).
+  const EXP_UNEXPL_SHARE = 0.30;
+  const EXP_CENTRE_BLOCK = 0.04;
   const LPF_STEP = 20;    // Hz, one LPF proposal step
   if (!gate.bad && roll && rotorHz > 0) {
     const lineTable = (A) => {
@@ -7917,7 +7927,7 @@ function analyze(data, opts) {
     if (p1) {
       const flArr = []; for (let i = 0; i < F.length; i++) if (F[i] > 100 && F[i] < 300) flArr.push(roll.psdA[i]);
       const pk1 = roll.peaks.find(p => Math.abs(p.f / rotorHz - 1) < 0.1);
-      if (pk1 && pk1.adcDb - medianOf(flArr) > 10) items.push({ group: 0, effect: p1.resid, cert: 0, kind: 'mech', title: 'Mechanical check (before any filter change)', change: 'Check blade balance / tracking', basis: `The roll 1x residual is ${f2(p1.resid)} deg/s, standing ${(pk1.adcDb - medianOf(flArr)).toFixed(0)} dB above the surrounding band.`, predict: 'A filter cannot reduce the source itself.', notes: ['1x vibration usually comes from a rotating imbalance; a notch can hide it but the cause stays.'] });
+      if (pk1 && pk1.adcDb - medianOf(flArr) > 10) items.push({ group: 0, effect: p1.resid, effectVal: p1.resid, delayDelta: 0, cert: 0, kind: 'mech', title: 'Mechanical check (before any filter change)', change: 'Check blade balance / tracking', basis: `The roll 1x residual is ${f2(p1.resid)} deg/s, standing ${(pk1.adcDb - medianOf(flArr)).toFixed(0)} dB above the surrounding band.`, predict: 'A filter cannot reduce the source itself.', notes: ['1x vibration usually comes from a rotating imbalance; a notch can hide it but the cause stays.'] });
     }
     // --- RPM notch Q / type proposals (roll / pitch, main harmonics with an applied notch) ---
     const minHzP = st.rpmMinHz > 0 ? st.rpmMinHz : 20, fadeHzP = 1.25 * minHzP;
@@ -7939,20 +7949,27 @@ function analyze(data, opts) {
           // replaces the former Q-up "depth" proposal.)
           const predWithDbl = () => { const nd0 = notchDb(A.freqs, rn.fc, rn.q, fader); const pred = A.psdA.map((v, i) => v + nd0[i]); return bandRms(A.freqs, pred, rn.fc - 2, rn.fc + 2); };
           const dblBasis = `${axJ} ${rn.harm}x (${rn.fc.toFixed(0)} Hz) has a centre residual of ${f2(L.center)} deg/s, larger than its shoulders at ${f2(L.shoulder)} deg/s - attenuation is being lost around the centre. The centre depth itself does not change with Q, so the change that works is adding a section.`;
-          const dblPredict = `That line's residual ${f2(L.resid)} -> ${f2(predWithDbl())} deg/s (predicted). Group delay grows by about +${f2(notchDelayMs(rn.fc, rn.q))} ms (predicted).`;
+          const dblAfter = predWithDbl();
+          const dblPredict = `That line's residual ${f2(L.resid)} -> ${f2(dblAfter)} deg/s (predicted). Group delay grows by about +${f2(notchDelayMs(rn.fc, rn.q))} ms (predicted).`;
           const dblNotes = ['Prerequisite: the headspeed scale (gear-ratio setting) matches the real headspeed (if it is off, the notch keeps missing the centre).', 'The current notch type is not recorded in the log, so this proposal assumes the notch is currently single. If it is already double, ignore this.', 'Do not combine this with a Q change.'];
           if (st.rpmPreset === 0) {
-            items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: L.resid - predWithDbl(), cert: 0, kind: 'rpmtype', title: `Double the RPM notch (${axJ} ${rn.harm}x)`, change: `Notch type for ${axJ} ${rn.harm}x: single -> double`, basis: dblBasis, predict: dblPredict, notes: dblNotes });
+            items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: L.resid - dblAfter, effectVal: L.resid - dblAfter, delayDelta: notchDelayMs(rn.fc, rn.q), cert: 0, kind: 'rpmtype', title: `Double the RPM notch (${axJ} ${rn.harm}x)`, change: `Notch type for ${axJ} ${rn.harm}x: single -> double`, basis: dblBasis, predict: dblPredict, notes: dblNotes });
           } else if (st.rpmPreset === 2 && rn.harm === 2) {
             // Medium -> High turns the 2x notch into a wider triple: the only
             // preset step that strengthens an already-covered line.
             const key = '2>3'; const S = (presetSteps[key] = presetSteps[key] || { from: 2, to: 3, strength: [], cover: [] }); S.strength.push({ t: `${axJ} ${rn.harm}x (centre residual ${f2(L.center)} deg/s)`, e: L.center });
           } else {
-            items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: L.resid - predWithDbl(), cert: 0, kind: 'rpmtype', title: `Double the RPM notch (${axJ} ${rn.harm}x, via Custom)`, change: `Switch to Custom and set ${axJ} ${rn.harm}x to double`, basis: dblBasis, predict: dblPredict, notes: ['The preset cannot strengthen this line alone. Doubling is done by leaving the preset and switching to Custom.', ...dblNotes] });
+            items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: L.resid - dblAfter, effectVal: L.resid - dblAfter, delayDelta: notchDelayMs(rn.fc, rn.q), cert: 0, kind: 'rpmtype', title: `Double the RPM notch (${axJ} ${rn.harm}x, via Custom)`, change: `Switch to Custom and set ${axJ} ${rn.harm}x to double`, basis: dblBasis, predict: dblPredict, notes: ['The preset cannot strengthen this line alone. Doubling is done by leaving the preset and switching to Custom.', ...dblNotes] });
           }
         } else if (L.shoulder >= LINE_OK && L.shoulder > L.center * 1.2 && (rn.harm === 1 || rn.harm === 2)) {
           const q2 = Math.max(1, Math.round(rn.q * 0.7 * 2) / 2); if (q2 >= rn.q) continue;
-          items.push({ group: comp.dominant === 'shoulder' ? 1 : 2, effect: L.shoulder - L.center, cert: 0, kind: 'rpmq', title: `RPM notch width (${axJ} ${rn.harm}x)`, change: `Q ${f1d(rn.q)} -> ${f1d(q2)}`, basis: `${axJ} ${rn.harm}x (${rn.fc.toFixed(0)} Hz) has shoulders of ${f2(L.shoulder)} deg/s against a centre of ${f2(L.center)} deg/s - the skirt spread by headspeed wander remains.`, predict: `The shoulder residual should fall, but the centre attenuation gets shallower. Group delay +${f2(Math.max(0, notchDelayMs(rn.fc, q2) - notchDelayMs(rn.fc, rn.q)))} ms (predicted).`, notes: ['Widening trades against phase cost. Do not combine with a deepening (Q-up) change.', ...(st.rpmPreset > 0 ? ['This change leaves the preset and is made under Custom.'] : [])] });
+          const qDelay = Math.max(0, notchDelayMs(rn.fc, q2) - notchDelayMs(rn.fc, rn.q));
+          // Predicted shoulder after widening: apply the theory delta
+          // (old notch -> new notch) to the measured filtered PSD.
+          const ndQ = notchDb(A.freqs, rn.fc, q2, fader).map((v, i) => v - notchDb(A.freqs, rn.fc, rn.q, fader)[i]);
+          const predQ = A.psdA.map((v, i) => v + ndQ[i]);
+          const shAfter = Math.sqrt(Math.max(0, bandPow(A.freqs, predQ, rn.fc - 8, rn.fc - 3) + bandPow(A.freqs, predQ, rn.fc + 3, rn.fc + 8)));
+          items.push({ group: comp.dominant === 'shoulder' ? 1 : 2, effect: L.shoulder - L.center, effectVal: L.shoulder - shAfter, delayDelta: qDelay, axKey: A.name + ':' + rn.harm, lineRef: { axJ, harm: rn.harm, fc: rn.fc, q: rn.q, q2, center: L.center, shoulder: L.shoulder }, cert: 0, kind: 'rpmq', title: `RPM notch width (${axJ} ${rn.harm}x)`, change: `Q ${f1d(rn.q)} -> ${f1d(q2)}`, basis: `${axJ} ${rn.harm}x (${rn.fc.toFixed(0)} Hz) has shoulders of ${f2(L.shoulder)} deg/s against a centre of ${f2(L.center)} deg/s - the skirt spread by headspeed wander remains.`, predict: `The shoulder residual should fall, but the centre attenuation gets shallower. Group delay +${f2(qDelay)} ms (predicted).`, notes: ['Widening trades against phase cost. Do not combine with a deepening (Q-up) change.', ...(st.rpmPreset > 0 ? ['This change leaves the preset and is made under Custom.'] : [])] });
         }
       }
     }
@@ -7976,7 +7993,7 @@ function analyze(data, opts) {
             const S = (presetSteps[key] = presetSteps[key] || { from: st.rpmPreset, to: st.rpmPreset + 1, strength: [], cover: [] }); S.cover.push({ t: `${axJ} ${h}x (residual ${f2(L.resid)} deg/s)`, e: L.resid });
           } else if (!items.some(it => it.kind === 'rpmadd' && it.harmKey === h)) {
             const higher = (st.rpmPreset === 1 && h >= 5) ? 'Raising the strength to High would also add it, but that is a bigger bundle; adding just this notch under Custom keeps the change isolated.' : 'The next strength up does not add this line either.';
-            items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: L.resid, cert: 0, kind: 'rpmadd', harmKey: h, title: `Add an RPM notch (${h}x, via Custom)`, change: `Switch to Custom and add a main ${h}x notch`, basis: `${axJ} ${h}x (${L.fc.toFixed(0)} Hz) has a residual of ${f2(L.resid)} deg/s, but the current settings have no notch on this line.`, predict: 'A notch will be added, so that line should fall (confirm the size of the effect on the next log).', notes: ['This change leaves the preset and is made under Custom. ' + higher] });
+            items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: L.resid, effectVal: L.resid, delayDelta: null, cert: 0, kind: 'rpmadd', harmKey: h, title: `Add an RPM notch (${h}x, via Custom)`, change: `Switch to Custom and add a main ${h}x notch`, basis: `${axJ} ${h}x (${L.fc.toFixed(0)} Hz) has a residual of ${f2(L.resid)} deg/s, but the current settings have no notch on this line.`, predict: 'A notch will be added, so that line should fall (confirm the size of the effect on the next log).', notes: ['This change leaves the preset and is made under Custom. ' + higher] });
           }
         }
       }
@@ -7984,7 +8001,7 @@ function analyze(data, opts) {
         const S = presetSteps[key], info = STEP_INFO[key];
         const trig = [...S.strength.map(s => 'Strengthened: ' + s.t), ...S.cover.map(s => 'Uncovered line: ' + s.t)];
         const eff = Math.max(0, ...S.strength.map(s => s.e), ...S.cover.map(s => s.e));
-        items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: eff, cert: 0, kind: 'rpmpreset', title: `Raise the RPM filter strength (${PRESET_NAME[S.from]} -> ${PRESET_NAME[S.to]})`, change: `RPM filter strength ${PRESET_NAME[S.from]} -> ${PRESET_NAME[S.to]}`, basis: `On this log, the following lines are involved. ${trig.join(' / ')}.`, predict: `This step changes: ${info ? info.adds : ''}. Check the effect of the added/strengthened notches on the next log.`, notes: ['A preset change is a bundle of changes at once. Single-variable attribution is not possible, so judge the next log as a whole.', 'Do not combine with other proposals (Q or type changes).'] });
+        items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: eff, effectVal: eff, delayDelta: null, cert: 0, kind: 'rpmpreset', title: `Raise the RPM filter strength (${PRESET_NAME[S.from]} -> ${PRESET_NAME[S.to]})`, change: `RPM filter strength ${PRESET_NAME[S.from]} -> ${PRESET_NAME[S.to]}`, basis: `On this log, the following lines are involved. ${trig.join(' / ')}.`, predict: `This step changes: ${info ? info.adds : ''}. Check the effect of the added/strengthened notches on the next log.`, notes: ['A preset change is a bundle of changes at once. Single-variable attribution is not possible, so judge the next log as a whole.', 'Do not combine with other proposals (Q or type changes).'] });
       }
     }
     // --- LPF proposals (roll as reference; the setting is global) ---
@@ -7998,13 +8015,13 @@ function analyze(data, opts) {
       for (const A of [axes[0], axes[1]]) { if (!A) continue; for (const pk of A.peaks) { if (pk.f < st.lpf1Hz * 0.9 || pk.f > upHz + 60) continue; const d1 = lpfDb(A.freqs, st.lpf1Type, upHz), d0 = lpfDb(A.freqs, st.lpf1Type, st.lpf1Hz); const pred = A.psdA.map((v, i) => v + d1[i] - d0[i]); const r2 = bandRms(A.freqs, pred, pk.f - 2, pk.f + 2); if (r2 >= LINE_OK) { blockedLine = { f: pk.f, r: r2 }; break; } } if (blockedLine) break; }
       const floorCost = up.floor - roll.floorRms, delayGain = roll.delayMs - up.delay;
       if (!blockedLine && floorCost <= Math.max(0.05, roll.floorRms * 0.05) && delayGain >= 0.15) {
-        items.push({ group: 2, effect: delayGain, cert: 0, kind: 'lpf', title: 'Raise LPF1 (buy back delay)', change: `gyro LPF1 ${Math.round(st.lpf1Hz)} -> ${upHz} Hz`, basis: `The band that opens up (${Math.round(st.lpf1Hz)} to ${upHz + 60} Hz) holds no strong line that a notch does not cover. Current group delay (roll) is ${f1d(roll.delayMs)} ms and the noise floor is ${f2(roll.floorRms)} deg/s.`, predict: `Group delay ${f1d(roll.delayMs)} -> ${f1d(up.delay)} ms, noise floor ${f2(roll.floorRms)} -> ${f2(up.floor)} deg/s (both predicted).`, notes: ['LPF2 is not changed. More high-frequency floor passes, so check servo noise / heating after the flight.'] });
+        items.push({ group: 2, effect: delayGain, effectVal: delayGain, delayDelta: up.delay - roll.delayMs, lpfDir: 'up', cert: 0, kind: 'lpf', title: 'Raise LPF1 (buy back delay)', change: `gyro LPF1 ${Math.round(st.lpf1Hz)} -> ${upHz} Hz`, basis: `The band that opens up (${Math.round(st.lpf1Hz)} to ${upHz + 60} Hz) holds no strong line that a notch does not cover. Current group delay (roll) is ${f1d(roll.delayMs)} ms and the noise floor is ${f2(roll.floorRms)} deg/s.`, predict: `Group delay ${f1d(roll.delayMs)} -> ${f1d(up.delay)} ms, noise floor ${f2(roll.floorRms)} -> ${f2(up.floor)} deg/s (both predicted).`, notes: ['LPF2 is not changed. More high-frequency floor passes, so check servo noise / heating after the flight.'] });
       }
       // lower: only when the floor is high in absolute terms
       const floorThresh = comp.dominant === 'floor' ? 1.0 : FLOOR_HIGH;
       if (roll.floorRms >= floorThresh && st.lpf1Hz - LPF_STEP >= 40) {
         const dnHz = st.lpf1Hz - LPF_STEP, dn = mkPred(dnHz);
-        items.push({ group: comp.dominant === 'floor' ? 1 : 2, effect: roll.floorRms - dn.floor, cert: 0, kind: 'lpf', title: 'Lower LPF1 (suppress the noise floor)', change: `gyro LPF1 ${Math.round(st.lpf1Hz)} -> ${dnHz} Hz`, basis: `The filtered noise floor (200-500 Hz) is high at ${f2(roll.floorRms)} deg/s on roll - a level that shows up as D-term noise and servo jitter.`, predict: `Noise floor ${f2(roll.floorRms)} -> ${f2(dn.floor)} deg/s, group delay ${f1d(roll.delayMs)} -> ${f1d(dn.delay)} ms (both predicted).`, notes: ['This change adds delay. Check in flight that the stops do not feel dull.'] });
+        items.push({ group: comp.dominant === 'floor' ? 1 : 2, effect: roll.floorRms - dn.floor, effectVal: roll.floorRms - dn.floor, delayDelta: dn.delay - roll.delayMs, lpfDir: 'dn', cert: 0, kind: 'lpf', title: 'Lower LPF1 (suppress the noise floor)', change: `gyro LPF1 ${Math.round(st.lpf1Hz)} -> ${dnHz} Hz`, basis: `The filtered noise floor (200-500 Hz) is high at ${f2(roll.floorRms)} deg/s on roll - a level that shows up as D-term noise and servo jitter.`, predict: `Noise floor ${f2(roll.floorRms)} -> ${f2(dn.floor)} deg/s, group delay ${f1d(roll.delayMs)} -> ${f1d(dn.delay)} ms (both predicted).`, notes: ['This change adds delay. Check in flight that the stops do not feel dull.'] });
       }
     }
     // --- static notch for a fixed-frequency stray peak ---
@@ -8019,15 +8036,110 @@ function analyze(data, opts) {
           let wHalf = 3; { let li = 0; for (let i = 0; i < F.length; i++) if (Math.abs(F[i] - stray.f) < Math.abs(F[li] - stray.f)) li = i; const lvl = roll.psdR[li] - 3; let a = li, b = li; while (a > 0 && roll.psdR[a] > lvl) a--; while (b < F.length - 1 && roll.psdR[b] > lvl) b++; wHalf = Math.max(3, (F[b] - F[a]) / 2); }
           const cut = Math.max(10, Math.round(stray.f - Math.max(5, wHalf)));
           const qS = notchQ(Math.round(stray.f), cut);
-          if (qS > 0) { const nd = notchDb(F, Math.round(stray.f), qS, 1); const pred = roll.psdA.map((v, i) => v + nd[i]); items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: rS - bandRms(F, pred, stray.f - 2, stray.f + 2), cert: 0, kind: 'static', title: 'Add a static notch (fixed-frequency peak)', change: `Static notch ${Math.round(stray.f)} Hz / cutoff ${cut} Hz ON`, basis: `The peak near ${stray.f.toFixed(0)} Hz matches no main/tail/motor harmonic, and its filtered residual is ${f2(rS)} deg/s.`, predict: `That peak's residual ${f2(rS)} -> ${f2(bandRms(F, pred, stray.f - 2, stray.f + 2))} deg/s (predicted).`, notes: ['One log cannot tell whether this peak follows the headspeed or is fixed. Confirm it appears at the same frequency on a log from another headspeed (another bank) before adding it.'] }); }
+          if (qS > 0) { const nd = notchDb(F, Math.round(stray.f), qS, 1); const pred = roll.psdA.map((v, i) => v + nd[i]); const stAfter = bandRms(F, pred, stray.f - 2, stray.f + 2); items.push({ group: comp.dominant === 'line' ? 1 : 2, effect: rS - stAfter, effectVal: rS - stAfter, delayDelta: notchDelayMs(Math.round(stray.f), qS), cert: 0, kind: 'static', title: 'Add a static notch (fixed-frequency peak)', change: `Static notch ${Math.round(stray.f)} Hz / cutoff ${cut} Hz ON`, basis: `The peak near ${stray.f.toFixed(0)} Hz matches no main/tail/motor harmonic, and its filtered residual is ${f2(rS)} deg/s.`, predict: `That peak's residual ${f2(rS)} -> ${f2(stAfter)} deg/s (predicted).`, notes: ['One log cannot tell whether this peak follows the headspeed or is fixed. Confirm it appears at the same frequency on a log from another headspeed (another bank) before adding it.'] }); }
         }
       }
     }
-    // --- dynamic notch count (estimate only: placement is not in the log) ---
-    const maxLine = rLines.reduce((m, L) => Math.max(m, L.resid), 0);
-    if (st.dynCount >= 3 && maxLine < LINE_OK && roll.floorRms < FLOOR_HIGH) {
-      items.push({ group: 3, effect: 0, cert: 1, kind: 'dyn', title: 'Reduce the dynamic notches (buy back delay, estimate)', change: `Dynamic notches ${Math.round(st.dynCount)} -> ${Math.round(st.dynCount) - 1}`, basis: `The largest line residual is ${f2(maxLine)} deg/s and the noise floor is ${f2(roll.floorRms)} deg/s - already small enough.`, predict: 'Delay should fall and the residual may grow, but the amounts are not quantified (see the note).', notes: ['Where the dynamic notches actually sit is not recorded in the log, so this proposal is an estimate. Always confirm on the next log that the residual did not grow.'] });
+    // ---------- v0.8: delay-cost / self-evaluation decoration (spec 論点E) ----------
+    // Every proposal carries an explicit delay cost and a self-evaluation
+    // line DERIVED BY RULE from its own computed numbers (predicted effect
+    // vs delay cost), never free text per proposal type. The ratio bands
+    // (deg/s of predicted effect per ms of delay cost) are provisional,
+    // pending outside-log calibration like the other thresholds.
+    const EVAL_RATIO_GOOD = 1.5, EVAL_RATIO_MID = 0.5;
+    const delayCostText = (it) => {
+      if (it.kind === 'expdyn') return 'Falls (amount only as a ranged estimate - see the prediction)';
+      if (it.delayDelta === null || it.delayDelta === undefined) return 'Rises (the amount is not predicted)';
+      if (Math.abs(it.delayDelta) < 0.005) return 'None (group delay does not change)';
+      if (it.delayDelta > 0) return `Group delay +${it.delayDelta.toFixed(2)} ms (predicted)`;
+      return `None (group delay falls by ${(-it.delayDelta).toFixed(2)} ms, predicted)`;
+    };
+    const selfEvalText = (it) => {
+      if (it.kind === 'expdyn') return 'The benefit (delay bought back) can only be stated as a range; this change is settled by the test.';
+      if (it.kind === 'lpf' && it.lpfDir === 'up') return 'A delay-buyback change; the noise-floor increase is expected to be small (checked in the firing conditions).';
+      if (it.delayDelta === null || it.delayDelta === undefined) return 'The delay cost cannot be quantified, so the effect-vs-cost comparison is made on the next log.';
+      if (Math.abs(it.delayDelta) < 0.005) return 'An effect is expected at no delay cost.';
+      if (it.delayDelta < 0) return 'This change moves delay in the falling direction.';
+      const r = it.effectVal / it.delayDelta;
+      if (r >= EVAL_RATIO_GOOD) return 'The effect and the cost are in balance.';
+      if (r >= EVAL_RATIO_MID) return 'The effect is limited; weigh it against the delay cost.';
+      return 'The cost runs ahead of the effect.';
+    };
+    // ---------- v0.8: experimental proposals (spec 論点2/B/C) ----------
+    // Replaces the old "all quiet" dyn item. The basis is per-component
+    // sufficiency + a relative unexplained-delay share; see EXP_* above.
+    const fadedNotchDelayMs = (fc, Q, fader) => {
+      if (!(fader > 0)) return 0;
+      if (fader >= 1) return notchDelayMs(fc, Q);
+      return groupDelayMs((f) => { const h = biquadResp(fc, Q, 'notch', f); return [1 + fader * (h[0] - 1), fader * h[1]]; });
+    };
+    const explainedDelayMs = (A) => {
+      let s = lpfDelayMs(st.lpf1Type, st.lpf1Hz) + lpfDelayMs(st.lpf2Type, st.lpf2Hz);
+      for (const rn of A.rpmMain) { const fd = Math.min(1, Math.max(0, (rn.fc - minHzP) / (fadeHzP - minHzP || 1))); s += fadedNotchDelayMs(rn.fc, rn.q, fd); }
+      return s;
+    };
+    const experiments = [];
+    const totPow = comp.totalDeg * comp.totalDeg;
+    // mechanical roll 1x: the same stand-out condition as the mech proposal
+    const pk1x = roll.peaks.find(p => Math.abs(p.f / rotorHz - 1) < 0.1);
+    const flArr2 = []; for (let i = 0; i < F.length; i++) if (F[i] > 100 && F[i] < 300) flArr2.push(roll.psdA[i]);
+    const mech1x = !!(pk1x && pk1x.adcDb - medianOf(flArr2) > 10);
+    const explainedMs = explainedDelayMs(roll);
+    const unexplMs = isFinite(roll.delayMs) ? Math.max(0, roll.delayMs - explainedMs) : 0;
+    const unexplShare = isFinite(roll.delayMs) && roll.delayMs > 0 ? unexplMs / roll.delayMs : 0;
+    const coveredHarm = new Set(roll.rpmMain.map(rn => String(rn.harm)));
+    const centreBlockedBy = rLines.filter(L => coveredHarm.has(String(L.harm)) && !(mech1x && L.harm === 1) && L.center > L.shoulder && totPow > 0 && (L.center * L.center) / totPow >= EXP_CENTRE_BLOCK);
+    const dynBasis = st.dynCount >= 3 && comp.dominant !== 'line' && centreBlockedBy.length === 0 && unexplShare >= EXP_UNEXPL_SHARE;
+    proposals.expBasis = { measuredDelay: roll.delayMs, explainedDelay: explainedMs, unexplainedShare: unexplShare, centreBlockedBy: centreBlockedBy.map(L => L.label), dominant: comp.dominant, dynBasis };
+    const maxLineR = rLines.reduce((m, L) => Math.max(m, L.resid), 0);
+    if (dynBasis) {
+      const N = Math.round(st.dynCount);
+      experiments.push({
+        kind: 'expdyn', title: 'Reduce the dynamic notches by one (delay-buyback test)',
+        purpose: `Of the measured group delay of ${f1d(roll.delayMs)} ms, theory (LPF + RPM notches) explains ${f1d(explainedMs)} ms; the remaining ${f1d(unexplMs)} ms (${(unexplShare * 100).toFixed(0)}% of the total) has no recorded source in the log. This test settles whether that "unexplained delay" is the burden of the dynamic notch group. Filtering is sufficient component by component (line centres are saturated and the residual is not line-dominated)${mech1x ? '. The roll 1x residual is suspected to come from a mechanical source, so it is excluded from this test\'s success criteria' : ''}.`,
+        change: `dyn_notch_count (dynamic notch count) ${N} -> ${N - 1}`,
+        restore: `dyn_notch_count = ${N} (the current value)`,
+        procedure: [`Before changing anything, write down the current value (dyn_notch_count = ${N}); that is the value to restore.`, 'Change only this one thing: reduce dyn_notch_count by one. Touch nothing else (if other settings change at the same time, the re-evaluation does not hold).', 'Fly a first short, hover-centred flight on the same bank and check the feel for anything abnormal.', 'If all is well, fly one normal flight on the same bank, take the log, read it in this tool, and compare against the success / retreat criteria below.'],
+        success: [`Group delay (roll, 5-20 Hz) falls below this log's ${f1d(roll.delayMs)} ms`, `Total residual (roll, 20-500 Hz) has not grown by more than 10% from this log's ${f2(comp.totalDeg)} deg/s`, `The largest line residual has not grown well past (25% or more) this log's ${f2(maxLineR)} deg/s`],
+        retreat: ['The total residual grew by more than 10% over this log', 'Any line residual grew 25% or more past this log\'s maximum', `If either applies, restore dyn_notch_count to ${N}.`],
+        abort: ['If you feel a new vibration or noise, servo buzzing/heating, or a clear change in the stops or handling, do not keep collecting data: land on the spot and restore dyn_notch_count to its original value.'],
+        branches: ['Success (delay fell, residual within criteria) -> keep the change and stop; reducing further is outside this test.', 'The residual grew -> evidence that the dynamic notches were doing real work. Restore the original value; the component that grew (shoulders -> RPM notch width, a specific line -> that line\'s notch) becomes the next target.', `Almost no change (delay and residual both within error) -> the dynamic notches are not the main cause of the delay. Suspicion moves to LPF1 (currently ${Math.round(st.lpf1Hz)} Hz).`],
+        predict: `Group delay may fall by somewhere in the range 0 to ${f1d(unexplMs)} ms (estimate, ranged - where the dynamic notches sit is not recorded, so no point prediction is made). The residual may grow.`,
+        delayDelta: null, effectVal: unexplMs,
+      });
+    } else if (comp.dominant === 'shoulder' && scaleOk) {
+      // No basis for the dyn test, but the decidable experiment is a
+      // notch-width test on the most shoulder-dominant line. The item
+      // moves out of the regular section (never duplicated).
+      const candQ = items.filter(it => it.kind === 'rpmq' && it.lineRef);
+      if (candQ.length) {
+        candQ.sort((a, b) => b.lineRef.shoulder - a.lineRef.shoulder);
+        const srcQ = candQ[0], LR = srcQ.lineRef;
+        items.splice(items.indexOf(srcQ), 1);
+        experiments.push({
+          kind: 'expq', title: `RPM notch width test (${LR.axJ} ${LR.harm}x)`,
+          purpose: `${LR.axJ} ${LR.harm}x (${LR.fc.toFixed(0)} Hz) is shoulder-dominant: shoulders of ${f2(LR.shoulder)} deg/s against a centre of ${f2(LR.center)} deg/s - what remains is the skirt spread by headspeed wander. How much of that skirt a wider notch (lower Q) can pick up depends on the next flight's wander, so a prediction cannot settle it. This test lowers Q, re-logs, and judges on the measured shoulder residual and delay.`,
+          change: `Q of ${LR.axJ} ${LR.harm}x: ${f1d(LR.q)} -> ${f1d(LR.q2)}`,
+          restore: `Q of ${LR.axJ} ${LR.harm}x = ${f1d(LR.q)} (the current value)`,
+          procedure: [`Before changing anything, write down the current value (Q of ${LR.axJ} ${LR.harm}x = ${f1d(LR.q)}); that is the value to restore.`, 'Change only this one thing: lower the Q of this line. Touch nothing else (if other settings change at the same time, the re-evaluation does not hold).', 'Fly a first short, hover-centred flight on the same bank and check the feel for anything abnormal.', 'If all is well, fly one normal flight on the same bank, take the log, read it in this tool, and compare against the success / retreat criteria below.'],
+          success: [`The shoulder residual (${LR.axJ} ${LR.harm}x) falls below this log's ${f2(LR.shoulder)} deg/s`, `The centre residual does not worsen by much (25% or more) from this log's ${f2(LR.center)} deg/s`, `The group-delay increase stays within the prediction (+${f2(srcQ.delayDelta)} ms)`],
+          retreat: ['The shoulder residual did not fall', 'The centre residual worsened by 25% or more', `If either applies, restore Q to ${f1d(LR.q)}.`],
+          abort: [`If you feel a new vibration or noise, servo buzzing/heating, or a clear change in the stops or handling, do not keep collecting data: land on the spot and restore Q to ${f1d(LR.q)}.`],
+          branches: ['Success (shoulder fell, within criteria) -> keep the change. Whether to widen other lines as well is judged separately on this log.', 'Almost no change -> the skirt is beyond the reach of width (the headspeed wander is too large). Restore Q and switch this shoulder to a "do not chase" judgement.', 'The centre worsened -> widening ate into the centre attenuation. Restore Q.'],
+          predict: srcQ.predict,
+          delayDelta: srcQ.delayDelta, effectVal: srcQ.effectVal,
+        });
+      }
     }
+    // 論点C (option ii): while an experiment stands, RPM-notch-family
+    // regular proposals stay listed but carry the sequencing note.
+    if (experiments.length) {
+      const CNOTE = 'The premise of this proposal may change with the result of the experimental proposal (if the experiment changes how the residual presents, this proposal\'s basis and priority change too). Judge this proposal after the experimental result is in.';
+      for (const it of items) if (it.kind === 'rpmq' || it.kind === 'rpmtype' || it.kind === 'rpmpreset' || it.kind === 'rpmadd') it.notes.push(CNOTE);
+    }
+    for (const it of items) { it.delayCost = delayCostText(it); it.selfEval = selfEvalText(it); }
+    for (const ex of experiments) { ex.delayCost = delayCostText(ex); ex.selfEval = selfEvalText(ex); }
+    proposals.experiments = experiments;
     items.sort((a, b) => (a.group - b.group) || (b.effect - a.effect) || (a.cert - b.cert));
     items.forEach((it, i) => { it.prio = i + 1; });
     proposals.items = items;
@@ -8214,6 +8326,8 @@ function render(r, fileName) {
     html += `<h3>${axJP[A.name]} - upper: vibration level</h3><canvas id="psd-${A.name}"></canvas>
              <h3>${axJP[A.name]} - lower: attenuation breakdown (stacked)</h3><canvas id="att-${A.name}"></canvas>`;
   }
+  html += `<div class="guide"><strong>How to read the charts: the orange (residual, estimate)</strong><br>
+      The orange is what remains after subtracting the part of the measured total attenuation that the configured filters' theory can explain - it is an estimate. Its contents are not one thing: the work of the dynamic notches, the shoulders of lines spread by headspeed wander, and theory-model error are all mixed in. A large orange does not by itself mean the filtering is insufficient. In particular, the shoulders of a line (the part spread around its centre) come mostly from headspeed wander, and widening an RPM notch barely reduces them. Treat the orange not as something to crush, but as a guide for reading the breakdown.</div>`;
   html += `<h3>Comments (findings from the measurements, with the next step)</h3>`;
   r.findings.forEach((fd, i) => {
     html += `<div class="finding${fd.warn ? ' warn' : ''}"><p><span class="badge b-fact">${i + 1}</span><strong>${esc(fd.title)}</strong>${fd.unverified ? ' <span class="badge" style="background:#475569;color:#fff">estimated, unverified</span>' : ''}</p><p>${esc(fd.body)}</p>${fd.action ? `<p class="action">-> Next step: ${esc(fd.action)}</p>` : ''}</div>`;
@@ -8223,9 +8337,9 @@ function render(r, fileName) {
     html += '<h3>Proposals (prioritised, with notes)</h3>';
     if (P.caution) html += `<div class="finding warn"><p><span class="badge b-fact">!</span><strong>${esc(P.caution.title)}</strong></p><p>${esc(P.caution.text)}</p></div>`;
     if (P.composition) { const c = P.composition; html += `<p class="muted">Residual breakdown (roll, 20-500 Hz, total ${c.totalDeg.toFixed(2)} deg/s): lines ${(c.line * 100).toFixed(0)}% / shoulders ${(c.shoulder * 100).toFixed(0)}% / noise floor ${(c.floor * 100).toFixed(0)}%</p>`; }
-    if (P.none) html += `<div class="finding"><p><span class="badge b-fact">OK</span><strong>No filter change is needed</strong></p><p>Line residuals and the noise floor are already small enough. Keep flying the current settings.</p></div>`;
+    if (P.none && !P.experiments.length) html += `<div class="finding"><p><span class="badge b-fact">OK</span><strong>No filter change is needed</strong></p><p>Line residuals and the noise floor are already small enough. Keep flying the current settings.</p></div>`;
     P.items.forEach((it) => {
-      html += `<div class="finding"><p><span class="badge b-fact">${it.prio}</span><strong>${esc(it.title)}</strong>${it.cert ? ' <span class="badge" style="background:#475569;color:#fff">estimate</span>' : ''}</p><p class="action">-> Change: ${esc(it.change)}</p><p>Basis: ${esc(it.basis)}</p><p>Prediction: ${esc(it.predict)}</p>${(it.notes || []).map(nt => `<p>Note: ${esc(nt)}</p>`).join('')}</div>`;
+      html += `<div class="finding"><p><span class="badge b-fact">${it.prio}</span><strong>${esc(it.title)}</strong>${it.cert ? ' <span class="badge" style="background:#475569;color:#fff">estimate</span>' : ''}</p><p class="action">-> Change: ${esc(it.change)}</p><p>Basis: ${esc(it.basis)}</p><p>Prediction: ${esc(it.predict)}</p><p>Delay cost: ${esc(it.delayCost || '')}</p><p>Self-evaluation: ${esc(it.selfEval || '')}</p>${(it.notes || []).map(nt => `<p>Note: ${esc(nt)}</p>`).join('')}</div>`;
     });
     if (P.items.length) html += '<p class="muted">How to try them: all supported proposals are listed, but flight-test them one at a time from the top. Change nothing else, re-log with the same bank and flying style, and compare before/after.</p>';
     if (P.gearUnverified && (P.gearUnverified.tail || P.gearUnverified.motor)) {
@@ -8240,6 +8354,16 @@ function render(r, fileName) {
       const partsN = [sideNote('tail', 'tail ratio'), sideNote('motor', 'motor ratio')].filter(Boolean);
       if (partsN.length) html += `<p class="muted">Note: ${partsN.join('; ')} (dashed in the charts). Read any proposal that depends on it as conditional on that ratio being right.</p>`;
     }
+  }
+  if (r.proposals && r.proposals.experiments && r.proposals.experiments.length) {
+    const P = r.proposals;
+    html += '<h3>Experimental proposals (settled by a test flight)</h3>';
+    html += `<div class="guide"><strong>About experimental proposals (please read)</strong><br>
+        An experimental proposal settles a question that log-based prediction alone cannot decide, by flying one test flight and re-evaluating on the next log. The expected benefit is a ranged estimate, not a promise. Change only the one item named in the proposal, and always write down the value before the change. If during the flight you feel a new vibration or noise, servo buzzing/heating, or a clear change in handling, do not keep collecting data: abort the test on the spot, land, and restore the original settings.</div>`;
+    const ul = (arr) => '<ul style="margin:4px 0 8px 18px;padding:0">' + arr.map(s => `<li>${esc(s)}</li>`).join('') + '</ul>';
+    P.experiments.forEach((ex) => {
+      html += `<div class="finding"><p><span class="badge" style="background:#b45309;color:#fff">TEST</span><strong>${esc(ex.title)}</strong></p><p>Purpose: ${esc(ex.purpose)}</p><p class="action">-> Change: ${esc(ex.change)} (value to restore: ${esc(ex.restore)})</p><p>Procedure:</p>${ul(ex.procedure)}<p>Success criteria:</p>${ul(ex.success)}<p>Retreat criteria:</p>${ul(ex.retreat)}<p>Abort criteria:</p>${ul(ex.abort)}<p>Result branches:</p>${ul(ex.branches)}<p>Prediction: ${esc(ex.predict)}</p><p>Delay cost: ${esc(ex.delayCost || '')}</p><p>Self-evaluation: ${esc(ex.selfEval || '')}</p></div>`;
+    });
   }
   if (r.checklist && r.checklist.length) {
     const chip = { ok: ['OK', '#15803d'], warn: ['Check', '#b91c1c'], info: ['Note', '#475569'], bench: ['Bench check', '#0e7490'] };
