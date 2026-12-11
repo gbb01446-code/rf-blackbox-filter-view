@@ -67,7 +67,7 @@
 
 <footer>
   <p>読み方： <span class="badge b-fact">確実</span> 実測した事実 ／ <span class="badge b-maybe">可能性</span> ログからの解釈（要テストフライトで確認）。推奨は一度に1つだけ変更し、変更前後のログで比べるのが前提です。このツールは「自分のログで何が起きているか分かるまで」の入口版で、フライトの狙いや体感までは判断しません。</p>
-  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.8</p>
+  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.9</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -8015,11 +8015,45 @@ function analyze(data, opts) {
       if (!blockedLine && floorCost <= Math.max(0.05, roll.floorRms * 0.05) && delayGain >= 0.15) {
         items.push({ group: 2, effect: delayGain, effectVal: delayGain, delayDelta: up.delay - roll.delayMs, lpfDir: 'up', cert: 0, kind: 'lpf', title: 'LPF1 を上げる（遅延の買い戻し）', change: `gyro LPF1 ${Math.round(st.lpf1Hz)} → ${upHz} Hz`, basis: `開く帯域（${Math.round(st.lpf1Hz)}〜${upHz + 60} Hz）に、ノッチでカバーされていない強いラインはありません。現在の群遅延はロール ${f1d(roll.delayMs)} ms、ノイズフロアは ${f2(roll.floorRms)} °/s です。`, predict: `群遅延 ${f1d(roll.delayMs)} → ${f1d(up.delay)} ms、ノイズフロア ${f2(roll.floorRms)} → ${f2(up.floor)} °/s（いずれも予測）。`, notes: ['LPF2 は変更しません。上げた分だけ高域のノイズフロアが通るため、サーボの鳴き・発熱をフライト後に確認してください。'] });
       }
-      // lower: only when the floor is high in absolute terms
+      // lower: only when the floor is high in absolute terms.
+      // v0.9 (next-update list item 1): under exactly this gate, up to
+      // three floor-treatment candidates are predicted and ranked by
+      // delay efficiency (predicted floor reduction per ms of added
+      // delay): (a) lower LPF1 Hz (the v0.8 behaviour), (b) LPF1 type
+      // 1st-order -> 2nd order at the same Hz (only from the 1st-order
+      // family 1/3/6; target type 2 SECOND_ORDER), (c) enable LPF2 as
+      // PT1 at 2x the LPF1 corner (only while LPF2 is OFF). The best
+      // candidate becomes the proposal; the others are listed in the
+      // notes with their figures so the comparison stays visible.
       const floorThresh = comp.dominant === 'floor' ? 1.0 : FLOOR_HIGH;
       if (roll.floorRms >= floorThresh && st.lpf1Hz - LPF_STEP >= 40) {
+        const mkPredDelta = (deltaDb, delayDeltaMs) => { const pred = roll.psdA.map((v, i) => v + deltaDb[i]); return { floor: bandRms(F, pred, 200, 500), delay: roll.delayMs + delayDeltaMs }; };
+        const subDb = (a, b) => a.map((v, i) => v - b[i]);
+        const lpf1HzR = Math.round(st.lpf1Hz);
         const dnHz = st.lpf1Hz - LPF_STEP, dn = mkPred(dnHz);
-        items.push({ group: comp.dominant === 'floor' ? 1 : 2, effect: roll.floorRms - dn.floor, effectVal: roll.floorRms - dn.floor, delayDelta: dn.delay - roll.delayMs, lpfDir: 'dn', cert: 0, kind: 'lpf', title: 'LPF1 を下げる（ノイズフロアの抑制）', change: `gyro LPF1 ${Math.round(st.lpf1Hz)} → ${dnHz} Hz`, basis: `フィルター後のノイズフロア（200–500 Hz）はロール ${f2(roll.floorRms)} °/s と高めです。D 項のノイズとサーボ jitter に出やすい水準です。`, predict: `ノイズフロア ${f2(roll.floorRms)} → ${f2(dn.floor)} °/s、群遅延 ${f1d(roll.delayMs)} → ${f1d(dn.delay)} ms（いずれも予測）。`, notes: ['遅延が増える変更です。止まりの感触が鈍くならないか、フライトで確認してください。'] });
+        const cands = [{ id: 'lower', label: `LPF1 を下げる（${lpf1HzR} → ${dnHz} Hz）`, title: 'LPF1 を下げる（ノイズフロアの抑制）', change: `gyro LPF1 ${lpf1HzR} → ${dnHz} Hz`, floor: dn.floor, delay: dn.delay }];
+        if (st.lpf1Type === 1 || st.lpf1Type === 3 || st.lpf1Type === 6) {
+          const dD = lpfDelayMs(2, st.lpf1Hz) - curD;
+          const pr = mkPredDelta(subDb(lpfDb(F, 2, st.lpf1Hz), lpfDb(F, st.lpf1Type, st.lpf1Hz)), dD);
+          cands.push({ id: 'type2', label: `LPF1 の2次化（${lpf1HzR} Hz のまま）`, title: 'LPF1 の2次化（ノイズフロアの抑制）', change: `gyro LPF1 を 1次 → 2次（${lpf1HzR} Hz のまま）`, floor: pr.floor, delay: pr.delay });
+        }
+        let lpf2Hz = 0;
+        if (st.lpf2Type === 0) {
+          lpf2Hz = Math.round(2 * st.lpf1Hz / 10) * 10;
+          const dD = lpfDelayMs(3, lpf2Hz) - lpfDelayMs(st.lpf2Type, st.lpf2Hz);
+          const pr = mkPredDelta(subDb(lpfDb(F, 3, lpf2Hz), lpfDb(F, st.lpf2Type, st.lpf2Hz)), dD);
+          cands.push({ id: 'lpf2', label: `LPF2 の追加（PT1 / ${lpf2Hz} Hz）`, title: 'LPF2 の追加（ノイズフロアの抑制）', change: `gyro LPF2 を PT1 / ${lpf2Hz} Hz で有効化`, floor: pr.floor, delay: pr.delay });
+        }
+        for (const c of cands) { c.delayDelta = c.delay - roll.delayMs; c.reduction = roll.floorRms - c.floor; c.eff = c.delayDelta > 0.005 ? c.reduction / c.delayDelta : (c.reduction > 0 ? Infinity : -Infinity); }
+        const ranked = cands.slice().sort((a, b) => b.eff - a.eff); // stable: ties keep lower/type2/lpf2 order
+        const win = ranked[0];
+        const notes = ['遅延が増える変更です。止まりの感触が鈍くならないか、フライトで確認してください。'];
+        if (cands.length > 1) {
+          const fmtC = (c) => `${c.label}: フロア ${f2(c.floor)} °/s・群遅延 ${f1d(c.delay)} ms（+${c.delayDelta.toFixed(2)} ms）`;
+          notes.push(`候補の比較（いずれも予測。遅延あたりのフロア低減が最も大きい候補を推奨しています）: ${ranked.map(fmtC).join(' ／ ')}。`);
+        }
+        if (lpf2Hz > 0) notes.push(`LPF2 の候補は型（PT1）と Hz（${lpf2Hz} Hz）の両方を設定してください。ヘッダーに表示されている LPF2 の Hz は、型が NONE の間は無効な保存値なので、この値で上書きが必要です。`);
+        items.push({ group: comp.dominant === 'floor' ? 1 : 2, effect: win.reduction, effectVal: win.reduction, delayDelta: win.delayDelta, lpfDir: 'dn', cert: 0, kind: 'lpf', lpfCands: ranked.map(c => ({ id: c.id, floor: c.floor, delay: c.delay, delayDelta: c.delayDelta, eff: c.eff, chosen: c === win })), title: win.title, change: win.change, basis: `フィルター後のノイズフロア（200–500 Hz）はロール ${f2(roll.floorRms)} °/s と高めです。D 項のノイズとサーボ jitter に出やすい水準です。`, predict: `ノイズフロア ${f2(roll.floorRms)} → ${f2(win.floor)} °/s、群遅延 ${f1d(roll.delayMs)} → ${f1d(win.delay)} ms（いずれも予測）。`, notes });
       }
     }
     // --- static notch for a fixed-frequency stray peak ---
@@ -8088,20 +8122,29 @@ function analyze(data, opts) {
     const coveredHarm = new Set(roll.rpmMain.map(rn => String(rn.harm)));
     const centreBlockedBy = rLines.filter(L => coveredHarm.has(String(L.harm)) && !(mech1x && L.harm === 1) && L.center > L.shoulder && totPow > 0 && (L.center * L.center) / totPow >= EXP_CENTRE_BLOCK);
     const dynBasis = st.dynCount >= 3 && comp.dominant !== 'line' && centreBlockedBy.length === 0 && unexplShare >= EXP_UNEXPL_SHARE;
-    proposals.expBasis = { measuredDelay: roll.delayMs, explainedDelay: explainedMs, unexplainedShare: unexplShare, centreBlockedBy: centreBlockedBy.map(L => L.label), dominant: comp.dominant, dynBasis };
+    // v0.9 (next-update list item 2): the dyn placement range splits the
+    // residual into "possibly dyn" (in range) and "other" (out of range,
+    // which by definition cannot be dynamic-notch work). The dyn -1
+    // experiment is judged on the IN-RANGE residual total (dyn range
+    // intersected with the 20-500 Hz analysis band), so changes outside
+    // the range cannot muddy the verdict.
+    const dynRangeValid = st.dynCount > 0 && st.dynMin > 0 && st.dynMax > st.dynMin;
+    const inLo = dynRangeValid ? Math.max(20, st.dynMin) : 20, inHi = dynRangeValid ? Math.min(500, st.dynMax) : 500;
+    const inRangeDeg = bandRms(F, roll.psdA, inLo, inHi);
+    proposals.expBasis = { measuredDelay: roll.delayMs, explainedDelay: explainedMs, unexplainedShare: unexplShare, centreBlockedBy: centreBlockedBy.map(L => L.label), dominant: comp.dominant, dynBasis, dynRange: { min: st.dynMin, max: st.dynMax, valid: dynRangeValid }, inRangeDeg, inRangeBand: [inLo, inHi] };
     const maxLineR = rLines.reduce((m, L) => Math.max(m, L.resid), 0);
     if (dynBasis) {
       const N = Math.round(st.dynCount);
       experiments.push({
         kind: 'expdyn', title: 'ダイナミックノッチを1つ減らす（遅延の買い戻しテスト）',
-        purpose: `実測の群遅延 ${f1d(roll.delayMs)} ms のうち、理論（LPF＋RPMノッチ）で説明できるのは ${f1d(explainedMs)} ms で、残り ${f1d(unexplMs)} ms（全体の ${(unexplShare * 100).toFixed(0)}%）の出所はログに記録されていません。この「説明のつかない遅延」がダイナミックノッチ群の負担かどうかを確かめるテストです。フィルターの効きは要素ごとに足りています（ライン中心は飽和し、残留はライン支配ではありません）${mech1x ? '。なおロール 1× の残りは機械側の発生源が疑われるため、このテストの成否には含めません' : ''}。`,
+        purpose: `実測の群遅延 ${f1d(roll.delayMs)} ms のうち、理論（LPF＋RPMノッチ）で説明できるのは ${f1d(explainedMs)} ms で、残り ${f1d(unexplMs)} ms（全体の ${(unexplShare * 100).toFixed(0)}%）の出所はログに記録されていません。この「説明のつかない遅延」がダイナミックノッチ群の負担かどうかを確かめるテストです。フィルターの効きは要素ごとに足りています（ライン中心は飽和し、残留はライン支配ではありません）${mech1x ? '。なおロール 1× の残りは機械側の発生源が疑われるため、このテストの成否には含めません' : ''}。${dynRangeValid ? `判定の対象は dyn 範囲（${Math.round(st.dynMin)}–${Math.round(st.dynMax)} Hz）内の残留です（範囲外の残留は定義上ダイナミックノッチの仕事ではないため、判定には使いません）。` : ''}`,
         change: `dyn_notch_count（ダイナミックノッチ数） ${N} → ${N - 1}`,
         restore: `dyn_notch_count = ${N}（現在の値）`,
         procedure: [`変更前に現在の値（dyn_notch_count = ${N}）を控えてください。戻す先はこの値です。`, '変更は dyn_notch_count を1つ減らす、これだけです。他の設定は一切触らないでください（同時に変えると再評価が成立しません）。', '最初のフライトは短く、ホバー中心で、同じバンクで飛ばし、異常がないか感触を確かめてください。', '問題なければ同じバンクで通常フライトを1本飛ばしてログを取り、このツールで読み直して下の成功条件／撤回条件と比べてください。'],
-        success: [`群遅延（ロール、5–20 Hz）が今回の ${f1d(roll.delayMs)} ms を下回る`, `残留の合計（ロール、20–500 Hz）が今回の ${f2(comp.totalDeg)} °/s から1割以上増えていない`, `ライン残留の最大値が今回の ${f2(maxLineR)} °/s を大きく（25%以上）上回らない`],
-        retreat: ['残留の合計が今回より1割を超えて増えた', 'いずれかのライン残留が今回の最大値を25%以上上回った', `当てはまったら dyn_notch_count を ${N} に戻してください。`],
+        success: [`群遅延（ロール、5–20 Hz）が今回の ${f1d(roll.delayMs)} ms を下回る`, `${dynRangeValid ? `dyn 範囲内（${inLo}–${inHi} Hz）` : `残留の合計（${inLo}–${inHi} Hz）`}の残留（ロール）が今回の ${f2(inRangeDeg)} °/s から1割以上増えていない`, `ライン残留の最大値が今回の ${f2(maxLineR)} °/s を大きく（25%以上）上回らない`],
+        retreat: [dynRangeValid ? 'dyn 範囲内の残留が今回より1割を超えて増えた' : '残留の合計が今回より1割を超えて増えた', 'いずれかのライン残留が今回の最大値を25%以上上回った', `当てはまったら dyn_notch_count を ${N} に戻してください。`],
         abort: ['新しい振動や異音、サーボの唸り・発熱、止まりや操縦感の明らかな変化を感じたら、データ取りを続けず、その場で着陸して dyn_notch_count を元の値に戻してください。'],
-        branches: ['成功（遅延が下がり、残留が条件内）→ そのまま採用して止めます。これ以上減らすのは今回のテストの対象外です。', '残留が育った → ダイナミックノッチが実際に仕事をしていた証拠です。元の値に戻し、育った成分（肩なら RPM ノッチの幅、特定のラインならそのラインのノッチ）が次の対象になります。', `ほぼ変化なし（遅延・残留とも誤差の範囲）→ ダイナミックノッチは遅延の主因ではありませんでした。次の容疑は LPF1（現在 ${Math.round(st.lpf1Hz)} Hz）の側へ移ります。`],
+        branches: ['成功（遅延が下がり、残留が条件内）→ そのまま採用して止めます。これ以上減らすのは今回のテストの対象外です。', '残留が育った → ダイナミックノッチが実際に仕事をしていた証拠です。元の値に戻し、育った成分（肩なら RPM ノッチの幅、特定のラインならそのラインのノッチ）が次の対象になります。', `ほぼ変化なし（遅延・残留とも誤差の範囲）→ ダイナミックノッチは遅延の主因ではありませんでした。次の容疑は LPF1（現在 ${Math.round(st.lpf1Hz)} Hz）の側へ移ります。`, `dyn 範囲外（${inHi} Hz より上など）の残留が変わっていても、それはダイナミックノッチの効果ではないので、このテストの判定には使わないでください（別の問題として記録してください）。`],
         predict: `群遅延は 0〜${f1d(unexplMs)} ms の範囲で減る可能性があります（推定・幅つき。ダイナミックノッチの実配置は記録されないため、点での予測はしません）。残留は増える可能性があります。`,
         delayDelta: null, effectVal: unexplMs,
       });
@@ -8258,7 +8301,7 @@ function setupCanvas(cv, h) {
   const ctx = cv.getContext('2d'); ctx.scale(dpr, dpr);
   return { ctx, W, H };
 }
-const COL = { raw: '#2563eb', adc: '#ea580c', lpf: '#3b82f6', rpm: '#22c55e', stat: '#a855f7', resid: '#f97316', harm: '#7c3aed', tail: '#0e7490', motor: '#e11d48', grid: '#8883', text: '#888' };
+const COL = { raw: '#2563eb', adc: '#ea580c', lpf: '#3b82f6', rpm: '#22c55e', stat: '#a855f7', resid: '#f97316', residOther: '#9ca3af', harm: '#7c3aed', tail: '#0e7490', motor: '#e11d48', grid: '#8883', text: '#888' };
 function xScale(W, pl, pr) { return (f) => pl + (f - 5) / (500 - 5) * (W - pl - pr); }
 
 function drawPSD(cv, A, rotorHz) {
@@ -8283,14 +8326,22 @@ function drawPSD(cv, A, rotorHz) {
   ctx.fillStyle = COL.text; ctx.fillText('振動の強さ (PSD・dB)', 4, pt - 10);
 }
 
-function drawStack(cv, A, rotorHz) {
+function drawStack(cv, A, rotorHz, dyn) {
   const { ctx, W, H } = setupCanvas(cv, 290);
   const pl = 52, pr = 12, pt = 26, pb = 30, iw = W - pl - pr, ih = H - pt - pb;
   const Y = (v) => pt + v / 62 * ih, X = xScale(W, pl, pr); // attenuation 0..62 downward
   ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = COL.text; ctx.strokeStyle = COL.grid;
   for (let v = 0; v <= 60; v += 20) { ctx.beginPath(); ctx.moveTo(pl, Y(v)); ctx.lineTo(pl + iw, Y(v)); ctx.stroke(); ctx.fillText(v + '', 24, Y(v) + 4); }
   for (let f = 100; f <= 500; f += 100) { ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(f + '', X(f) - 8, pt + ih + 18); }
-  const layers = [[A.lpfAtt, COL.lpf], [A.rpmAtt, COL.rpm], [A.statAtt, COL.stat], [A.residAtt, COL.resid]];
+  // v0.9: split the residual at the dyn placement range. In range keeps
+  // the orange ("possibly dynamic-notch work"); out of range is a muted
+  // grey ("other" — by definition it cannot be dynamic-notch work).
+  // With no dyn notches or an invalid range, the whole residual is grey
+  // and no boundary lines are drawn.
+  const dynValid = !!(dyn && dyn.count > 0 && dyn.min > 0 && dyn.max > dyn.min);
+  const residIn = new Float64Array(A.freqs.length), residOut = new Float64Array(A.freqs.length);
+  for (let i = 0; i < A.freqs.length; i++) { if (dynValid && A.freqs[i] >= dyn.min && A.freqs[i] <= dyn.max) residIn[i] = A.residAtt[i]; else residOut[i] = A.residAtt[i]; }
+  const layers = [[A.lpfAtt, COL.lpf], [A.rpmAtt, COL.rpm], [A.statAtt, COL.stat], [residIn, COL.resid], [residOut, COL.residOther]];
   const cum = new Float64Array(A.freqs.length);
   for (const [ys, col] of layers) {
     ctx.fillStyle = col; ctx.globalAlpha = 0.85; ctx.beginPath();
@@ -8302,13 +8353,23 @@ function drawStack(cv, A, rotorHz) {
   ctx.strokeStyle = '#111827'; ctx.lineWidth = 1.5; ctx.beginPath();
   for (let i = 0; i < A.freqs.length; i++) { const x = X(A.freqs[i]), y = Y(A.empAtt[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
   ctx.stroke(); ctx.lineWidth = 1;
+  if (dynValid) { // dyn placement-range boundaries (thin lines + label)
+    ctx.strokeStyle = 'rgba(249,115,22,0.65)'; ctx.lineWidth = 1;
+    for (const bf of [dyn.min, dyn.max]) { if (bf < 5 || bf > 500) continue; ctx.beginPath(); ctx.moveTo(X(bf), pt); ctx.lineTo(X(bf), pt + ih); ctx.stroke(); }
+    ctx.fillStyle = COL.resid;
+    const lbl = `dyn 範囲 ${Math.round(dyn.min)}–${Math.round(dyn.max)} Hz`;
+    const lx = Math.min(Math.max(X((dyn.min + dyn.max) / 2) - ctx.measureText(lbl).width / 2, pl + 4), pl + iw - ctx.measureText(lbl).width - 4);
+    ctx.fillText(lbl, lx, pt + ih - 6);
+  }
   ctx.strokeStyle = COL.harm; ctx.fillStyle = COL.harm; ctx.setLineDash([5, 4]);
   for (let k = 1; k <= 6; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; if (A.tailUnv) ctx.setLineDash([2, 3]); for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + '×' + (A.tailUnv && k === 1 ? '（推定・未検証）' : ''), X(f) + 3, pt + 26); } if (A.tailUnv) ctx.setLineDash([5, 4]); } if (A.motorHz) { ctx.strokeStyle = COL.motor; ctx.fillStyle = COL.motor; if (A.motorUnv) ctx.setLineDash([2, 3]); ctx.beginPath(); ctx.moveTo(X(A.motorHz), pt); ctx.lineTo(X(A.motorHz), pt + ih); ctx.stroke(); ctx.fillText('M1×' + (A.motorUnv ? '（推定・未検証）' : ''), X(A.motorHz) + 3, pt + 40); if (A.motorUnv) ctx.setLineDash([5, 4]); }
   if (A.altTailHz || A.altMotorHz) { ctx.setLineDash([1, 3]); if (A.altTailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; ctx.beginPath(); ctx.moveTo(X(A.altTailHz), pt); ctx.lineTo(X(A.altTailHz), pt + ih); ctx.stroke(); ctx.fillText('候補B T1×', X(A.altTailHz) + 3, pt + 54); } if (A.altMotorHz) { ctx.strokeStyle = COL.motor; ctx.fillStyle = COL.motor; ctx.beginPath(); ctx.moveTo(X(A.altMotorHz), pt); ctx.lineTo(X(A.altMotorHz), pt + ih); ctx.stroke(); ctx.fillText('候補B M1×', X(A.altMotorHz) + 3, pt + 68); } }
   ctx.setLineDash([]);
-  const items = [[COL.lpf, 'LPF（理論）'], [COL.rpm, ('RPMノッチ・メイン' + (A.hasTail ? '＋テール' : '') + (A.motorHz ? '＋モーター' : '') + '（理論）')], [COL.stat, '静的ノッチ（理論）'], [COL.resid, 'ダイナミック＋その他（残差・推定）'], ['#111827', '実測の総減衰']];
+  const items = [[COL.lpf, 'LPF（理論）'], [COL.rpm, ('RPMノッチ・メイン' + (A.hasTail ? '＋テール' : '') + (A.motorHz ? '＋モーター' : '') + '（理論）')], [COL.stat, '静的ノッチ（理論）'],
+    ...(dynValid ? [[COL.resid, '残差・dyn範囲内（ダイナミックの可能性・推定）'], [COL.residOther, '残差・dyn範囲外（その他・推定）']] : [[COL.residOther, '残差（その他・推定）']]),
+    ['#111827', '実測の総減衰']];
   let ly = pt + ih - items.length * 16 - 4;
-  for (const [c, t] of items) { ctx.fillStyle = c; ctx.fillRect(pl + iw - 268, ly - 9, 14, 9); ctx.fillStyle = COL.text; ctx.fillText(t, pl + iw - 248, ly); ly += 16; }
+  for (const [c, t] of items) { ctx.fillStyle = c; ctx.fillRect(pl + iw - 308, ly - 9, 14, 9); ctx.fillStyle = COL.text; ctx.fillText(t, pl + iw - 288, ly); ly += 16; }
   ctx.fillStyle = COL.text; ctx.fillText('減衰 (dB) — 下ほど消えている', 4, pt - 10);
 }
 
@@ -8325,8 +8386,8 @@ function render(r, fileName) {
     html += `<h3>${axJP[A.name]} — 上段：振動の強さ</h3><canvas id="psd-${A.name}"></canvas>
              <h3>${axJP[A.name]} — 下段：減衰の内訳（色分け面積）</h3><canvas id="att-${A.name}"></canvas>`;
   }
-  html += `<div class="guide"><strong>グラフの読み方：オレンジ（残差・推定）について</strong><br>
-      オレンジは、実測の総減衰から「設定されたフィルターの理論」で説明できる分を差し引いた残りで、推定値です。中身はひとつではなく、ダイナミックノッチの働き・回転数の揺れで広がったラインの肩・理論モデルの誤差などが混ざっています。オレンジが大きいことが、そのままフィルター不足を意味するわけではありません。とくにラインの肩（中心の周りに広がった部分）は回転数の揺れによるものが大半で、RPMノッチの幅を広げてもほとんど減りません。オレンジは「潰すべき対象」ではなく、内訳を読むための目安として扱ってください。</div>`;
+  html += `<div class="guide"><strong>グラフの読み方：オレンジとグレー（残差・推定）について</strong><br>
+      オレンジとグレーは、実測の総減衰から「設定されたフィルターの理論」で説明できる分を差し引いた残りで、推定値です。ダイナミックノッチの配置範囲（下段グラフの縦線の内側）の残差をオレンジ、範囲外の残差をグレーで分けています。範囲外の残差は、定義上ダイナミックノッチの仕事ではあり得ません（境界は配置の範囲で、ノッチの裾自体は境界を少し越えます）。範囲内のオレンジの中身もひとつではなく、ダイナミックノッチの働き・回転数の揺れで広がったラインの肩・理論モデルの誤差などが混ざっています。残差が大きいことが、そのままフィルター不足を意味するわけではありません。とくにラインの肩（中心の周りに広がった部分）は回転数の揺れによるものが大半で、RPMノッチの幅を広げてもほとんど減りません。残差は「潰すべき対象」ではなく、内訳を読むための目安として扱ってください。</div>`;
   html += `<h3>コメント（実測からの所見と次の一手）</h3>`;
   r.findings.forEach((fd, i) => {
     html += `<div class="finding${fd.warn ? ' warn' : ''}"><p><span class="badge b-fact">${i + 1}</span><strong>${esc(fd.title)}</strong>${fd.unverified ? ' <span class="badge" style="background:#475569;color:#fff">推定・未検証</span>' : ''}</p><p>${esc(fd.body)}</p>${fd.action ? `<p class="action">→ 次の一手：${esc(fd.action)}</p>` : ''}</div>`;
@@ -8381,7 +8442,7 @@ function render(r, fileName) {
   };
   html += `<h3>前提と読み方</h3>
   <div class="verdict v-na"><p>フィルター設定（ヘッダー申告）: LPF1 ${lpfTxt(s.lpf1Hz, s.lpf1Type)} ／ LPF2 ${lpfTxt(s.lpf2Hz, s.lpf2Type)} ／ 静的ノッチ ${esc(JSON.stringify(s.notchHz))} Hz ／ ダイナミックノッチ ${f0(s.dynCount)} 個・Q ${f1(s.dynQ / 10)}・${f0(s.dynMin)}〜${f0(s.dynMax)} Hz ／ RPMプリセット ${f0(s.rpmPreset)}・最小 ${f0(s.rpmMinHz)} Hz</p>
-  <p>青とオレンジ（上段）の差が、下段の黒線（実測の総減衰）です。内訳のうち LPF・RPMメイン側・静的ノッチは理論計算、その他（ダイナミックノッチ、モデル誤差）は残差として推定しています。テール／モーター側の RPM ノッチは、ギア比がヘッダーに無いため、手入力・保存値・推定のいずれかで比が使われている分を理論に含めます。実測で裏付けが取れていない比については、理論線を破線で描き「推定・未検証」と表示します（解析自体は止めません）。理論寄与は実測総量で上限を切っています（瞬時値のノッチ中心は -60 dB 以下まで落ちますが、区間平均の実測ではそこまで見えません）。フィルター動作レートは 4000 Hz と仮定しています（500 Hz 以下の大きさにはほぼ影響しません）。テール比が使われている場合はヨーのグラフも表示します。</p></div>`;
+  <p>青とオレンジ（上段）の差が、下段の黒線（実測の総減衰）です。内訳のうち LPF・RPMメイン側・静的ノッチは理論計算、その他は残差として推定し、ダイナミックノッチの配置範囲内をオレンジ、範囲外（定義上ダイナミックノッチの仕事ではない分）をグレーで分けています。テール／モーター側の RPM ノッチは、ギア比がヘッダーに無いため、手入力・保存値・推定のいずれかで比が使われている分を理論に含めます。実測で裏付けが取れていない比については、理論線を破線で描き「推定・未検証」と表示します（解析自体は止めません）。理論寄与は実測総量で上限を切っています（瞬時値のノッチ中心は -60 dB 以下まで落ちますが、区間平均の実測ではそこまで見えません）。フィルター動作レートは 4000 Hz と仮定しています（500 Hz 以下の大きさにはほぼ影響しません）。テール比が使われている場合はヨーのグラフも表示します。</p></div>`;
   lastResult = r;
   // Close-call runner-up pair: dotted candidate-B markers on every
   // chart — but ONLY for a side whose in-use ratio comes from the
@@ -8395,7 +8456,7 @@ function render(r, fileName) {
   renderEstCard(r);
   $el('report').innerHTML = html;
   $el('report-wrap').style.display = '';
-  for (const A of r.axes) { drawPSD($el('psd-' + A.name), A, r.segment.rotorHz); drawStack($el('att-' + A.name), A, r.segment.rotorHz); }
+  for (const A of r.axes) { drawPSD($el('psd-' + A.name), A, r.segment.rotorHz); drawStack($el('att-' + A.name), A, r.segment.rotorHz, { count: r.settings.dynCount, min: r.settings.dynMin, max: r.settings.dynMax }); }
 }
 
 

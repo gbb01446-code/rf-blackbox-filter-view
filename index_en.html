@@ -67,7 +67,7 @@
 
 <footer>
   <p>How to read the findings: every number comes from this log's own measurements. Change one thing at a time and compare before/after with a new log.</p>
-  <p>Decoding uses the Rotorflight Blackbox Explorer parser itself (rotorflight-blackbox release/2.3.0, GPL). Filter View v0.8 (EN)</p>
+  <p>Decoding uses the Rotorflight Blackbox Explorer parser itself (rotorflight-blackbox release/2.3.0, GPL). Filter View v0.9 (EN)</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -8017,11 +8017,45 @@ function analyze(data, opts) {
       if (!blockedLine && floorCost <= Math.max(0.05, roll.floorRms * 0.05) && delayGain >= 0.15) {
         items.push({ group: 2, effect: delayGain, effectVal: delayGain, delayDelta: up.delay - roll.delayMs, lpfDir: 'up', cert: 0, kind: 'lpf', title: 'Raise LPF1 (buy back delay)', change: `gyro LPF1 ${Math.round(st.lpf1Hz)} -> ${upHz} Hz`, basis: `The band that opens up (${Math.round(st.lpf1Hz)} to ${upHz + 60} Hz) holds no strong line that a notch does not cover. Current group delay (roll) is ${f1d(roll.delayMs)} ms and the noise floor is ${f2(roll.floorRms)} deg/s.`, predict: `Group delay ${f1d(roll.delayMs)} -> ${f1d(up.delay)} ms, noise floor ${f2(roll.floorRms)} -> ${f2(up.floor)} deg/s (both predicted).`, notes: ['LPF2 is not changed. More high-frequency floor passes, so check servo noise / heating after the flight.'] });
       }
-      // lower: only when the floor is high in absolute terms
+      // lower: only when the floor is high in absolute terms.
+      // v0.9 (next-update list item 1): under exactly this gate, up to
+      // three floor-treatment candidates are predicted and ranked by
+      // delay efficiency (predicted floor reduction per ms of added
+      // delay): (a) lower LPF1 Hz (the v0.8 behaviour), (b) LPF1 type
+      // 1st-order -> 2nd order at the same Hz (only from the 1st-order
+      // family 1/3/6; target type 2 SECOND_ORDER), (c) enable LPF2 as
+      // PT1 at 2x the LPF1 corner (only while LPF2 is OFF). The best
+      // candidate becomes the proposal; the others are listed in the
+      // notes with their figures so the comparison stays visible.
       const floorThresh = comp.dominant === 'floor' ? 1.0 : FLOOR_HIGH;
       if (roll.floorRms >= floorThresh && st.lpf1Hz - LPF_STEP >= 40) {
+        const mkPredDelta = (deltaDb, delayDeltaMs) => { const pred = roll.psdA.map((v, i) => v + deltaDb[i]); return { floor: bandRms(F, pred, 200, 500), delay: roll.delayMs + delayDeltaMs }; };
+        const subDb = (a, b) => a.map((v, i) => v - b[i]);
+        const lpf1HzR = Math.round(st.lpf1Hz);
         const dnHz = st.lpf1Hz - LPF_STEP, dn = mkPred(dnHz);
-        items.push({ group: comp.dominant === 'floor' ? 1 : 2, effect: roll.floorRms - dn.floor, effectVal: roll.floorRms - dn.floor, delayDelta: dn.delay - roll.delayMs, lpfDir: 'dn', cert: 0, kind: 'lpf', title: 'Lower LPF1 (suppress the noise floor)', change: `gyro LPF1 ${Math.round(st.lpf1Hz)} -> ${dnHz} Hz`, basis: `The filtered noise floor (200-500 Hz) is high at ${f2(roll.floorRms)} deg/s on roll - a level that shows up as D-term noise and servo jitter.`, predict: `Noise floor ${f2(roll.floorRms)} -> ${f2(dn.floor)} deg/s, group delay ${f1d(roll.delayMs)} -> ${f1d(dn.delay)} ms (both predicted).`, notes: ['This change adds delay. Check in flight that the stops do not feel dull.'] });
+        const cands = [{ id: 'lower', label: `Lower LPF1 (${lpf1HzR} -> ${dnHz} Hz)`, title: 'Lower LPF1 (suppress the noise floor)', change: `gyro LPF1 ${lpf1HzR} -> ${dnHz} Hz`, floor: dn.floor, delay: dn.delay }];
+        if (st.lpf1Type === 1 || st.lpf1Type === 3 || st.lpf1Type === 6) {
+          const dD = lpfDelayMs(2, st.lpf1Hz) - curD;
+          const pr = mkPredDelta(subDb(lpfDb(F, 2, st.lpf1Hz), lpfDb(F, st.lpf1Type, st.lpf1Hz)), dD);
+          cands.push({ id: 'type2', label: `LPF1 to 2nd order (still ${lpf1HzR} Hz)`, title: 'LPF1 to 2nd order (suppress the noise floor)', change: `gyro LPF1 type 1st order -> 2nd order (still ${lpf1HzR} Hz)`, floor: pr.floor, delay: pr.delay });
+        }
+        let lpf2Hz = 0;
+        if (st.lpf2Type === 0) {
+          lpf2Hz = Math.round(2 * st.lpf1Hz / 10) * 10;
+          const dD = lpfDelayMs(3, lpf2Hz) - lpfDelayMs(st.lpf2Type, st.lpf2Hz);
+          const pr = mkPredDelta(subDb(lpfDb(F, 3, lpf2Hz), lpfDb(F, st.lpf2Type, st.lpf2Hz)), dD);
+          cands.push({ id: 'lpf2', label: `Add LPF2 (PT1 / ${lpf2Hz} Hz)`, title: 'Add LPF2 (suppress the noise floor)', change: `Enable gyro LPF2 as PT1 / ${lpf2Hz} Hz`, floor: pr.floor, delay: pr.delay });
+        }
+        for (const c of cands) { c.delayDelta = c.delay - roll.delayMs; c.reduction = roll.floorRms - c.floor; c.eff = c.delayDelta > 0.005 ? c.reduction / c.delayDelta : (c.reduction > 0 ? Infinity : -Infinity); }
+        const ranked = cands.slice().sort((a, b) => b.eff - a.eff); // stable: ties keep lower/type2/lpf2 order
+        const win = ranked[0];
+        const notes = ['This change adds delay. Check in flight that the stops do not feel dull.'];
+        if (cands.length > 1) {
+          const fmtC = (c) => `${c.label}: floor ${f2(c.floor)} deg/s, group delay ${f1d(c.delay)} ms (+${c.delayDelta.toFixed(2)} ms)`;
+          notes.push(`Candidate comparison (all predicted; the candidate with the largest floor reduction per unit of delay is recommended): ${ranked.map(fmtC).join(' / ')}.`);
+        }
+        if (lpf2Hz > 0) notes.push(`For the LPF2 candidate, set BOTH the type (PT1) and the Hz (${lpf2Hz} Hz). Any LPF2 Hz shown in the header is an inert stored value while the type is NONE and must be overwritten with these values.`);
+        items.push({ group: comp.dominant === 'floor' ? 1 : 2, effect: win.reduction, effectVal: win.reduction, delayDelta: win.delayDelta, lpfDir: 'dn', cert: 0, kind: 'lpf', lpfCands: ranked.map(c => ({ id: c.id, floor: c.floor, delay: c.delay, delayDelta: c.delayDelta, eff: c.eff, chosen: c === win })), title: win.title, change: win.change, basis: `The filtered noise floor (200-500 Hz) is high at ${f2(roll.floorRms)} deg/s on roll - a level that shows up as D-term noise and servo jitter.`, predict: `Noise floor ${f2(roll.floorRms)} -> ${f2(win.floor)} deg/s, group delay ${f1d(roll.delayMs)} -> ${f1d(win.delay)} ms (both predicted).`, notes });
       }
     }
     // --- static notch for a fixed-frequency stray peak ---
@@ -8090,20 +8124,29 @@ function analyze(data, opts) {
     const coveredHarm = new Set(roll.rpmMain.map(rn => String(rn.harm)));
     const centreBlockedBy = rLines.filter(L => coveredHarm.has(String(L.harm)) && !(mech1x && L.harm === 1) && L.center > L.shoulder && totPow > 0 && (L.center * L.center) / totPow >= EXP_CENTRE_BLOCK);
     const dynBasis = st.dynCount >= 3 && comp.dominant !== 'line' && centreBlockedBy.length === 0 && unexplShare >= EXP_UNEXPL_SHARE;
-    proposals.expBasis = { measuredDelay: roll.delayMs, explainedDelay: explainedMs, unexplainedShare: unexplShare, centreBlockedBy: centreBlockedBy.map(L => L.label), dominant: comp.dominant, dynBasis };
+    // v0.9 (next-update list item 2): the dyn placement range splits the
+    // residual into "possibly dyn" (in range) and "other" (out of range,
+    // which by definition cannot be dynamic-notch work). The dyn -1
+    // experiment is judged on the IN-RANGE residual total (dyn range
+    // intersected with the 20-500 Hz analysis band), so changes outside
+    // the range cannot muddy the verdict.
+    const dynRangeValid = st.dynCount > 0 && st.dynMin > 0 && st.dynMax > st.dynMin;
+    const inLo = dynRangeValid ? Math.max(20, st.dynMin) : 20, inHi = dynRangeValid ? Math.min(500, st.dynMax) : 500;
+    const inRangeDeg = bandRms(F, roll.psdA, inLo, inHi);
+    proposals.expBasis = { measuredDelay: roll.delayMs, explainedDelay: explainedMs, unexplainedShare: unexplShare, centreBlockedBy: centreBlockedBy.map(L => L.label), dominant: comp.dominant, dynBasis, dynRange: { min: st.dynMin, max: st.dynMax, valid: dynRangeValid }, inRangeDeg, inRangeBand: [inLo, inHi] };
     const maxLineR = rLines.reduce((m, L) => Math.max(m, L.resid), 0);
     if (dynBasis) {
       const N = Math.round(st.dynCount);
       experiments.push({
         kind: 'expdyn', title: 'Reduce the dynamic notches by one (delay-buyback test)',
-        purpose: `Of the measured group delay of ${f1d(roll.delayMs)} ms, theory (LPF + RPM notches) explains ${f1d(explainedMs)} ms; the remaining ${f1d(unexplMs)} ms (${(unexplShare * 100).toFixed(0)}% of the total) has no recorded source in the log. This test settles whether that "unexplained delay" is the burden of the dynamic notch group. Filtering is sufficient component by component (line centres are saturated and the residual is not line-dominated)${mech1x ? '. The roll 1x residual is suspected to come from a mechanical source, so it is excluded from this test\'s success criteria' : ''}.`,
+        purpose: `Of the measured group delay of ${f1d(roll.delayMs)} ms, theory (LPF + RPM notches) explains ${f1d(explainedMs)} ms; the remaining ${f1d(unexplMs)} ms (${(unexplShare * 100).toFixed(0)}% of the total) has no recorded source in the log. This test settles whether that "unexplained delay" is the burden of the dynamic notch group. Filtering is sufficient component by component (line centres are saturated and the residual is not line-dominated)${mech1x ? '. The roll 1x residual is suspected to come from a mechanical source, so it is excluded from this test\'s success criteria' : ''}.${dynRangeValid ? ` The test is judged on the residual inside the dyn range (${Math.round(st.dynMin)}-${Math.round(st.dynMax)} Hz); residual outside that range cannot be dynamic-notch work by definition, so it is not used in the judgement.` : ''}`,
         change: `dyn_notch_count (dynamic notch count) ${N} -> ${N - 1}`,
         restore: `dyn_notch_count = ${N} (the current value)`,
         procedure: [`Before changing anything, write down the current value (dyn_notch_count = ${N}); that is the value to restore.`, 'Change only this one thing: reduce dyn_notch_count by one. Touch nothing else (if other settings change at the same time, the re-evaluation does not hold).', 'Fly a first short, hover-centred flight on the same bank and check the feel for anything abnormal.', 'If all is well, fly one normal flight on the same bank, take the log, read it in this tool, and compare against the success / retreat criteria below.'],
-        success: [`Group delay (roll, 5-20 Hz) falls below this log's ${f1d(roll.delayMs)} ms`, `Total residual (roll, 20-500 Hz) has not grown by more than 10% from this log's ${f2(comp.totalDeg)} deg/s`, `The largest line residual has not grown well past (25% or more) this log's ${f2(maxLineR)} deg/s`],
-        retreat: ['The total residual grew by more than 10% over this log', 'Any line residual grew 25% or more past this log\'s maximum', `If either applies, restore dyn_notch_count to ${N}.`],
+        success: [`Group delay (roll, 5-20 Hz) falls below this log's ${f1d(roll.delayMs)} ms`, `${dynRangeValid ? `In-range residual (roll, ${inLo}-${inHi} Hz)` : `Total residual (roll, ${inLo}-${inHi} Hz)`} has not grown by more than 10% from this log's ${f2(inRangeDeg)} deg/s`, `The largest line residual has not grown well past (25% or more) this log's ${f2(maxLineR)} deg/s`],
+        retreat: [dynRangeValid ? 'The in-range residual grew by more than 10% over this log' : 'The total residual grew by more than 10% over this log', 'Any line residual grew 25% or more past this log\'s maximum', `If either applies, restore dyn_notch_count to ${N}.`],
         abort: ['If you feel a new vibration or noise, servo buzzing/heating, or a clear change in the stops or handling, do not keep collecting data: land on the spot and restore dyn_notch_count to its original value.'],
-        branches: ['Success (delay fell, residual within criteria) -> keep the change and stop; reducing further is outside this test.', 'The residual grew -> evidence that the dynamic notches were doing real work. Restore the original value; the component that grew (shoulders -> RPM notch width, a specific line -> that line\'s notch) becomes the next target.', `Almost no change (delay and residual both within error) -> the dynamic notches are not the main cause of the delay. Suspicion moves to LPF1 (currently ${Math.round(st.lpf1Hz)} Hz).`],
+        branches: ['Success (delay fell, residual within criteria) -> keep the change and stop; reducing further is outside this test.', 'The residual grew -> evidence that the dynamic notches were doing real work. Restore the original value; the component that grew (shoulders -> RPM notch width, a specific line -> that line\'s notch) becomes the next target.', `Almost no change (delay and residual both within error) -> the dynamic notches are not the main cause of the delay. Suspicion moves to LPF1 (currently ${Math.round(st.lpf1Hz)} Hz).`, `If the residual outside the dyn range (above ${inHi} Hz, for example) changed, that is not an effect of the dynamic notches - do not use it to judge this test (record it as a separate matter).`],
         predict: `Group delay may fall by somewhere in the range 0 to ${f1d(unexplMs)} ms (estimate, ranged - where the dynamic notches sit is not recorded, so no point prediction is made). The residual may grow.`,
         delayDelta: null, effectVal: unexplMs,
       });
@@ -8259,7 +8302,7 @@ function setupCanvas(cv, h) {
   const ctx = cv.getContext('2d'); ctx.scale(dpr, dpr);
   return { ctx, W, H };
 }
-const COL = { raw: '#2563eb', adc: '#ea580c', lpf: '#3b82f6', rpm: '#22c55e', stat: '#a855f7', resid: '#f97316', harm: '#7c3aed', tail: '#0e7490', motor: '#e11d48', grid: '#8883', text: '#888' };
+const COL = { raw: '#2563eb', adc: '#ea580c', lpf: '#3b82f6', rpm: '#22c55e', stat: '#a855f7', resid: '#f97316', residOther: '#9ca3af', harm: '#7c3aed', tail: '#0e7490', motor: '#e11d48', grid: '#8883', text: '#888' };
 function xScale(W, pl, pr) { return (f) => pl + (f - 5) / (500 - 5) * (W - pl - pr); }
 
 function drawPSD(cv, A, rotorHz) {
@@ -8284,14 +8327,22 @@ function drawPSD(cv, A, rotorHz) {
   ctx.fillStyle = COL.text; ctx.fillText('Vibration level (PSD, dB)', 4, pt - 10);
 }
 
-function drawStack(cv, A, rotorHz) {
+function drawStack(cv, A, rotorHz, dyn) {
   const { ctx, W, H } = setupCanvas(cv, 290);
   const pl = 52, pr = 12, pt = 26, pb = 30, iw = W - pl - pr, ih = H - pt - pb;
   const Y = (v) => pt + v / 62 * ih, X = xScale(W, pl, pr); // attenuation 0..62 downward
   ctx.font = '11px system-ui, sans-serif'; ctx.fillStyle = COL.text; ctx.strokeStyle = COL.grid;
   for (let v = 0; v <= 60; v += 20) { ctx.beginPath(); ctx.moveTo(pl, Y(v)); ctx.lineTo(pl + iw, Y(v)); ctx.stroke(); ctx.fillText(v + '', 24, Y(v) + 4); }
   for (let f = 100; f <= 500; f += 100) { ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(f + '', X(f) - 8, pt + ih + 18); }
-  const layers = [[A.lpfAtt, COL.lpf], [A.rpmAtt, COL.rpm], [A.statAtt, COL.stat], [A.residAtt, COL.resid]];
+  // v0.9: split the residual at the dyn placement range. In range keeps
+  // the orange ("possibly dynamic-notch work"); out of range is a muted
+  // grey ("other" — by definition it cannot be dynamic-notch work).
+  // With no dyn notches or an invalid range, the whole residual is grey
+  // and no boundary lines are drawn.
+  const dynValid = !!(dyn && dyn.count > 0 && dyn.min > 0 && dyn.max > dyn.min);
+  const residIn = new Float64Array(A.freqs.length), residOut = new Float64Array(A.freqs.length);
+  for (let i = 0; i < A.freqs.length; i++) { if (dynValid && A.freqs[i] >= dyn.min && A.freqs[i] <= dyn.max) residIn[i] = A.residAtt[i]; else residOut[i] = A.residAtt[i]; }
+  const layers = [[A.lpfAtt, COL.lpf], [A.rpmAtt, COL.rpm], [A.statAtt, COL.stat], [residIn, COL.resid], [residOut, COL.residOther]];
   const cum = new Float64Array(A.freqs.length);
   for (const [ys, col] of layers) {
     ctx.fillStyle = col; ctx.globalAlpha = 0.85; ctx.beginPath();
@@ -8303,13 +8354,23 @@ function drawStack(cv, A, rotorHz) {
   ctx.strokeStyle = '#111827'; ctx.lineWidth = 1.5; ctx.beginPath();
   for (let i = 0; i < A.freqs.length; i++) { const x = X(A.freqs[i]), y = Y(A.empAtt[i]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }
   ctx.stroke(); ctx.lineWidth = 1;
+  if (dynValid) { // dyn placement-range boundaries (thin lines + label)
+    ctx.strokeStyle = 'rgba(249,115,22,0.65)'; ctx.lineWidth = 1;
+    for (const bf of [dyn.min, dyn.max]) { if (bf < 5 || bf > 500) continue; ctx.beginPath(); ctx.moveTo(X(bf), pt); ctx.lineTo(X(bf), pt + ih); ctx.stroke(); }
+    ctx.fillStyle = COL.resid;
+    const lbl = `dyn range ${Math.round(dyn.min)}-${Math.round(dyn.max)} Hz`;
+    const lx = Math.min(Math.max(X((dyn.min + dyn.max) / 2) - ctx.measureText(lbl).width / 2, pl + 4), pl + iw - ctx.measureText(lbl).width - 4);
+    ctx.fillText(lbl, lx, pt + ih - 6);
+  }
   ctx.strokeStyle = COL.harm; ctx.fillStyle = COL.harm; ctx.setLineDash([5, 4]);
   for (let k = 1; k <= 6; k++) { const f = rotorHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText(k + '×', X(f) + 3, pt + 12); } if (A.tailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; if (A.tailUnv) ctx.setLineDash([2, 3]); for (let k = 1; k <= 2; k++) { const f = A.tailHz * k; if (f > 500) break; ctx.beginPath(); ctx.moveTo(X(f), pt); ctx.lineTo(X(f), pt + ih); ctx.stroke(); ctx.fillText('T' + k + 'x' + (A.tailUnv && k === 1 ? ' (estimated, unverified)' : ''), X(f) + 3, pt + 26); } if (A.tailUnv) ctx.setLineDash([5, 4]); } if (A.motorHz) { ctx.strokeStyle = COL.motor; ctx.fillStyle = COL.motor; if (A.motorUnv) ctx.setLineDash([2, 3]); ctx.beginPath(); ctx.moveTo(X(A.motorHz), pt); ctx.lineTo(X(A.motorHz), pt + ih); ctx.stroke(); ctx.fillText('M1x' + (A.motorUnv ? ' (estimated, unverified)' : ''), X(A.motorHz) + 3, pt + 40); if (A.motorUnv) ctx.setLineDash([5, 4]); }
   if (A.altTailHz || A.altMotorHz) { ctx.setLineDash([1, 3]); if (A.altTailHz) { ctx.strokeStyle = COL.tail; ctx.fillStyle = COL.tail; ctx.beginPath(); ctx.moveTo(X(A.altTailHz), pt); ctx.lineTo(X(A.altTailHz), pt + ih); ctx.stroke(); ctx.fillText('Cand. B T1x', X(A.altTailHz) + 3, pt + 54); } if (A.altMotorHz) { ctx.strokeStyle = COL.motor; ctx.fillStyle = COL.motor; ctx.beginPath(); ctx.moveTo(X(A.altMotorHz), pt); ctx.lineTo(X(A.altMotorHz), pt + ih); ctx.stroke(); ctx.fillText('Cand. B M1x', X(A.altMotorHz) + 3, pt + 68); } }
   ctx.setLineDash([]);
-  const items = [[COL.lpf, 'LPF (theory)'], [COL.rpm, ('RPM notch - main' + (A.hasTail ? ' + tail' : '') + (A.motorHz ? ' + motor' : '') + ' (theory)')], [COL.stat, 'Static notch (theory)'], [COL.resid, 'Dynamic + other (residual, est.)'], ['#111827', 'Measured total attenuation']];
+  const items = [[COL.lpf, 'LPF (theory)'], [COL.rpm, ('RPM notch - main' + (A.hasTail ? ' + tail' : '') + (A.motorHz ? ' + motor' : '') + ' (theory)')], [COL.stat, 'Static notch (theory)'],
+    ...(dynValid ? [[COL.resid, 'Residual in dyn range (possibly dynamic, est.)'], [COL.residOther, 'Residual outside dyn range (other, est.)']] : [[COL.residOther, 'Residual (other, est.)']]),
+    ['#111827', 'Measured total attenuation']];
   let ly = pt + ih - items.length * 16 - 4;
-  for (const [c, t] of items) { ctx.fillStyle = c; ctx.fillRect(pl + iw - 268, ly - 9, 14, 9); ctx.fillStyle = COL.text; ctx.fillText(t, pl + iw - 248, ly); ly += 16; }
+  for (const [c, t] of items) { ctx.fillStyle = c; ctx.fillRect(pl + iw - 308, ly - 9, 14, 9); ctx.fillStyle = COL.text; ctx.fillText(t, pl + iw - 288, ly); ly += 16; }
   ctx.fillStyle = COL.text; ctx.fillText('Attenuation (dB) - further down = more removed', 4, pt - 10);
 }
 
@@ -8326,8 +8387,8 @@ function render(r, fileName) {
     html += `<h3>${axJP[A.name]} - upper: vibration level</h3><canvas id="psd-${A.name}"></canvas>
              <h3>${axJP[A.name]} - lower: attenuation breakdown (stacked)</h3><canvas id="att-${A.name}"></canvas>`;
   }
-  html += `<div class="guide"><strong>How to read the charts: the orange (residual, estimate)</strong><br>
-      The orange is what remains after subtracting the part of the measured total attenuation that the configured filters' theory can explain - it is an estimate. Its contents are not one thing: the work of the dynamic notches, the shoulders of lines spread by headspeed wander, and theory-model error are all mixed in. A large orange does not by itself mean the filtering is insufficient. In particular, the shoulders of a line (the part spread around its centre) come mostly from headspeed wander, and widening an RPM notch barely reduces them. Treat the orange not as something to crush, but as a guide for reading the breakdown.</div>`;
+  html += `<div class="guide"><strong>How to read the charts: the orange and grey (residual, estimate)</strong><br>
+      The orange and grey are what remains after subtracting the part of the measured total attenuation that the configured filters' theory can explain - an estimate. The residual inside the dynamic notches' placement range (between the vertical lines in the lower chart) is drawn orange, and the residual outside that range is drawn grey. Residual outside the range cannot be dynamic-notch work by definition (the boundary is the placement range; a notch's skirt itself crosses it slightly). Even inside the range, the orange is not one thing: the work of the dynamic notches, the shoulders of lines spread by headspeed wander, and theory-model error are all mixed in. A large residual does not by itself mean the filtering is insufficient. In particular, the shoulders of a line (the part spread around its centre) come mostly from headspeed wander, and widening an RPM notch barely reduces them. Treat the residual not as something to crush, but as a guide for reading the breakdown.</div>`;
   html += `<h3>Comments (findings from the measurements, with the next step)</h3>`;
   r.findings.forEach((fd, i) => {
     html += `<div class="finding${fd.warn ? ' warn' : ''}"><p><span class="badge b-fact">${i + 1}</span><strong>${esc(fd.title)}</strong>${fd.unverified ? ' <span class="badge" style="background:#475569;color:#fff">estimated, unverified</span>' : ''}</p><p>${esc(fd.body)}</p>${fd.action ? `<p class="action">-> Next step: ${esc(fd.action)}</p>` : ''}</div>`;
@@ -8382,7 +8443,7 @@ function render(r, fileName) {
   };
   html += `<h3>Assumptions and how to read this</h3>
   <div class="verdict v-na"><p>Filter settings (as declared in the header): LPF1 ${lpfTxt(s.lpf1Hz, s.lpf1Type)} / LPF2 ${lpfTxt(s.lpf2Hz, s.lpf2Type)} / static notch ${esc(JSON.stringify(s.notchHz))} Hz / dynamic notch ${f0(s.dynCount)} notches, Q ${f1(s.dynQ / 10)}, ${f0(s.dynMin)}-${f0(s.dynMax)} Hz / RPM preset ${f0(s.rpmPreset)}, min ${f0(s.rpmMinHz)} Hz</p>
-  <p>The gap between the blue and orange lines (upper chart) is the black line in the lower chart: the measured total attenuation. Of the breakdown, LPF, main-rotor RPM notch and static notch are computed from theory; everything else (dynamic notch, model error) is estimated as the residual. The gear ratios are not in the Blackbox header, so the tail/motor RPM notches are included in the theory for whichever ratio is in use (manual, saved, or estimated). For a ratio the measurement could not back up, the theory lines are drawn dashed and marked "estimated, unverified" (the analysis still runs). Theory contributions are capped at the measured total (an instantaneous notch centre goes below -60 dB, but a segment-averaged measurement cannot see that deep). The filter rate is assumed to be 4000 Hz (negligible effect on magnitudes below 500 Hz). The yaw charts are shown whenever a tail ratio is in use.</p></div>`;
+  <p>The gap between the blue and orange lines (upper chart) is the black line in the lower chart: the measured total attenuation. Of the breakdown, LPF, main-rotor RPM notch and static notch are computed from theory; everything else is estimated as the residual, split at the dynamic notches' placement range: orange inside the range, grey outside it (which by definition cannot be dynamic-notch work). The gear ratios are not in the Blackbox header, so the tail/motor RPM notches are included in the theory for whichever ratio is in use (manual, saved, or estimated). For a ratio the measurement could not back up, the theory lines are drawn dashed and marked "estimated, unverified" (the analysis still runs). Theory contributions are capped at the measured total (an instantaneous notch centre goes below -60 dB, but a segment-averaged measurement cannot see that deep). The filter rate is assumed to be 4000 Hz (negligible effect on magnitudes below 500 Hz). The yaw charts are shown whenever a tail ratio is in use.</p></div>`;
   lastResult = r;
   // Close-call runner-up pair: dotted candidate-B markers on every
   // chart — but ONLY for a side whose in-use ratio comes from the
@@ -8396,7 +8457,7 @@ function render(r, fileName) {
   renderEstCard(r);
   $el('report').innerHTML = html;
   $el('report-wrap').style.display = '';
-  for (const A of r.axes) { drawPSD($el('psd-' + A.name), A, r.segment.rotorHz); drawStack($el('att-' + A.name), A, r.segment.rotorHz); }
+  for (const A of r.axes) { drawPSD($el('psd-' + A.name), A, r.segment.rotorHz); drawStack($el('att-' + A.name), A, r.segment.rotorHz, { count: r.settings.dynCount, min: r.settings.dynMin, max: r.settings.dynMax }); }
 }
 
 
