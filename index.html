@@ -67,7 +67,7 @@
 
 <footer>
   <p>読み方： <span class="badge b-fact">確実</span> 実測した事実 ／ <span class="badge b-maybe">可能性</span> ログからの解釈（要テストフライトで確認）。推奨は一度に1つだけ変更し、変更前後のログで比べるのが前提です。このツールは「自分のログで何が起きているか分かるまで」の入口版で、フライトの狙いや体感までは判断しません。</p>
-  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.9</p>
+  <p>デコーダーには Rotorflight Blackbox Explorer 本体のパーサー（rotorflight-blackbox release/2.3.0、GPL）を使用しています。解析ルール：推奨値はそのログ自身の実測からのみ導く／ゲインはベース値・MasterGain・実効値を区別する／ヘッダーは開始時プロファイルの申告として扱う。 Filter View v0.9.1</p>
 </footer>
 
 <script>document.getElementById('drop').addEventListener('click', function(e){ if(e.target.id!=='file') document.getElementById('file').click(); });</script>
@@ -7315,6 +7315,8 @@ function groupDelayMs(respAt) {
   return mean(vals);
 }
 function lpfDelayMs(type, fc) { return groupDelayMs((f) => lpfResp(type, fc, f)); }
+// Signed delay figure for display: '+0.42' / '-0.04' (never '+-0.04').
+function fmtSignedMs(v) { return (v >= 0 ? '+' : '') + v.toFixed(2); }
 function notchDelayMs(fc, Q) { return groupDelayMs((f) => biquadResp(fc, Q, 'notch', f)); }
 // Band RMS (deg/s) of a dB PSD over [f0, f1].
 function bandRms(freqs, psdDb, f0, f1) {
@@ -8026,7 +8028,11 @@ function analyze(data, opts) {
       // candidate becomes the proposal; the others are listed in the
       // notes with their figures so the comparison stays visible.
       const floorThresh = comp.dominant === 'floor' ? 1.0 : FLOOR_HIGH;
-      if (roll.floorRms >= floorThresh && st.lpf1Hz - LPF_STEP >= 40) {
+      // v0.9.1 guard (audit): an LPF1 type outside the known FILTER_TYPE
+      // enum (0-9) is the nil filter in the firmware, so every candidate
+      // prediction would be meaningless; do not propose at all then.
+      const lpfTypeKnown = (t) => Number.isInteger(t) && t >= 0 && t <= 9;
+      if (roll.floorRms >= floorThresh && st.lpf1Hz - LPF_STEP >= 40 && lpfTypeKnown(st.lpf1Type)) {
         const mkPredDelta = (deltaDb, delayDeltaMs) => { const pred = roll.psdA.map((v, i) => v + deltaDb[i]); return { floor: bandRms(F, pred, 200, 500), delay: roll.delayMs + delayDeltaMs }; };
         const subDb = (a, b) => a.map((v, i) => v - b[i]);
         const lpf1HzR = Math.round(st.lpf1Hz);
@@ -8038,21 +8044,38 @@ function analyze(data, opts) {
           cands.push({ id: 'type2', label: `LPF1 の2次化（${lpf1HzR} Hz のまま）`, title: 'LPF1 の2次化（ノイズフロアの抑制）', change: `gyro LPF1 を 1次 → 2次（${lpf1HzR} Hz のまま）`, floor: pr.floor, delay: pr.delay });
         }
         let lpf2Hz = 0;
-        if (st.lpf2Type === 0) {
+        // An unknown non-zero LPF2 type is also the nil filter in the
+        // firmware, i.e. LPF2 is effectively OFF: offer the explicit
+        // type+Hz candidate just as for NONE.
+        const lpf2Unknown = st.lpf2Type !== 0 && !lpfTypeKnown(st.lpf2Type);
+        if (st.lpf2Type === 0 || lpf2Unknown) {
           lpf2Hz = Math.round(2 * st.lpf1Hz / 10) * 10;
           const dD = lpfDelayMs(3, lpf2Hz) - lpfDelayMs(st.lpf2Type, st.lpf2Hz);
           const pr = mkPredDelta(subDb(lpfDb(F, 3, lpf2Hz), lpfDb(F, st.lpf2Type, st.lpf2Hz)), dD);
           cands.push({ id: 'lpf2', label: `LPF2 の追加（PT1 / ${lpf2Hz} Hz）`, title: 'LPF2 の追加（ノイズフロアの抑制）', change: `gyro LPF2 を PT1 / ${lpf2Hz} Hz で有効化`, floor: pr.floor, delay: pr.delay });
         }
-        for (const c of cands) { c.delayDelta = c.delay - roll.delayMs; c.reduction = roll.floorRms - c.floor; c.eff = c.delayDelta > 0.005 ? c.reduction / c.delayDelta : (c.reduction > 0 ? Infinity : -Infinity); }
+        // v0.9.1 guard (audit): floor the efficiency denominator so a
+        // near-zero delay delta cannot win unconditionally via an
+        // infinite ratio (at LPF1 corner ~900 Hz the lower-Hz delta is
+        // ~0.005 ms). 0.05 ms is below the prediction/measurement
+        // resolution (phase-vs-group definition ~0.007 ms, filter-rate
+        // assumption ~0.017 ms) and below every normal candidate delta
+        // (fixtures 0.09-0.57 ms), so normal rankings are unchanged,
+        // while a genuinely free candidate still wins in proportion to
+        // its effect size.
+        const EFF_DELAY_FLOOR_MS = 0.05;
+        for (const c of cands) { c.delayDelta = c.delay - roll.delayMs; c.reduction = roll.floorRms - c.floor; c.eff = c.reduction / Math.max(c.delayDelta, EFF_DELAY_FLOOR_MS); }
         const ranked = cands.slice().sort((a, b) => b.eff - a.eff); // stable: ties keep lower/type2/lpf2 order
         const win = ranked[0];
         const notes = ['遅延が増える変更です。止まりの感触が鈍くならないか、フライトで確認してください。'];
         if (cands.length > 1) {
-          const fmtC = (c) => `${c.label}: フロア ${f2(c.floor)} °/s・群遅延 ${f1d(c.delay)} ms（+${c.delayDelta.toFixed(2)} ms）`;
+          const fmtC = (c) => `${c.label}: フロア ${f2(c.floor)} °/s・群遅延 ${f1d(c.delay)} ms（${fmtSignedMs(c.delayDelta)} ms）`;
           notes.push(`候補の比較（いずれも予測。遅延あたりのフロア低減が最も大きい候補を推奨しています）: ${ranked.map(fmtC).join(' ／ ')}。`);
         }
-        if (lpf2Hz > 0) notes.push(`LPF2 の候補は型（PT1）と Hz（${lpf2Hz} Hz）の両方を設定してください。ヘッダーに表示されている LPF2 の Hz は、型が NONE の間は無効な保存値なので、この値で上書きが必要です。`);
+        if (lpf2Hz > 0) notes.push(lpf2Unknown
+          ? `LPF2 の候補は型（PT1）と Hz（${lpf2Hz} Hz）の両方を設定してください。ヘッダーの LPF2 の型は未知の値で、実質 OFF として扱っています。表示されている Hz は無効な保存値なので、この値で上書きが必要です。`
+          : `LPF2 の候補は型（PT1）と Hz（${lpf2Hz} Hz）の両方を設定してください。ヘッダーに表示されている LPF2 の Hz は、型が NONE の間は無効な保存値なので、この値で上書きが必要です。`);
+        notes.push('なお、「高め」と判定する基準（フロア 1.0〜1.5 °/s）は、まだ他の機体のログで較正されていない暫定の目安です。機体や飛ばし方によっては、この水準でも問題にならないことがあります。');
         items.push({ group: comp.dominant === 'floor' ? 1 : 2, effect: win.reduction, effectVal: win.reduction, delayDelta: win.delayDelta, lpfDir: 'dn', cert: 0, kind: 'lpf', lpfCands: ranked.map(c => ({ id: c.id, floor: c.floor, delay: c.delay, delayDelta: c.delayDelta, eff: c.eff, chosen: c === win })), title: win.title, change: win.change, basis: `フィルター後のノイズフロア（200–500 Hz）はロール ${f2(roll.floorRms)} °/s と高めです。D 項のノイズとサーボ jitter に出やすい水準です。`, predict: `ノイズフロア ${f2(roll.floorRms)} → ${f2(win.floor)} °/s、群遅延 ${f1d(roll.delayMs)} → ${f1d(win.delay)} ms（いずれも予測）。`, notes });
       }
     }
@@ -8194,7 +8217,7 @@ function analyze(data, opts) {
   };
 }
 
-global.RFFV = { analyze, airborneFromEvents, _test: { welch, biquadMag, pt1Mag, notchQ } };
+global.RFFV = { analyze, airborneFromEvents, _test: { welch, biquadMag, pt1Mag, notchQ, fmtSignedMs } };
 if (typeof module !== 'undefined' && module.exports) module.exports = global.RFFV;
 })(typeof window !== 'undefined' ? window : globalThis);
 
